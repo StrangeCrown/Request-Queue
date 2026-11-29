@@ -1,0 +1,80 @@
+# ---------------------------------------------------------------------------
+# python
+# ---------------------------------------------------------------------------
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# ---------------------------------------------------------------------------
+# runtime state (created by the resolver while it runs)
+# ---------------------------------------------------------------------------
+resolver.log
+*.log
+mux/
+*.part
+*.tmp
+
+# ---------------------------------------------------------------------------
+# credentials and secrets - never commit these
+# ---------------------------------------------------------------------------
+cookies.txt
+cookies*.txt
+*.cookies
+.env
+.env.*
+*.pem
+*.key
+secrets.*
+credentials.*
+
+# ---------------------------------------------------------------------------
+# media: never in the repo. The mux cache (mux/) is ignored as a folder, but a
+# downloaded or copied clip dropped anywhere else must not be committable either.
+# ---------------------------------------------------------------------------
+*.mp4
+*.m4v
+*.mkv
+*.webm
+*.mov
+*.avi
+*.wmv
+*.flv
+*.mpg
+*.mpeg
+*.ts
+*.m2ts
+*.mts
+*.3gp
+*.ogv
+*.mp3
+*.m4a
+*.aac
+*.opus
+*.ogg
+*.flac
+*.wav
+*.vsrc
+*.asrc
+*-preview.png
+dock-preview.png
+
+# ---------------------------------------------------------------------------
+# local notes that stay on this machine
+# ---------------------------------------------------------------------------
+ARCHITECTURE.md
+
+# ---------------------------------------------------------------------------
+# editors and OS cruft
+# ---------------------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini

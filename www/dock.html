@@ -1,0 +1,1038 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Request-Queue — dock</title>
+<script>window.YTRQ_BUILD = '{{BUILD}}';</script>
+<style>
+  :root {
+    --bg: #131318;
+    --card: #1b1b22;
+    --line: #2a2a34;
+    --fg: #e9e9ef;
+    --dim: #8b8b98;
+    --faint: #5d6572;
+    --accent: #7fb3ff;
+    --live: #4ade80;
+    --warn: #e0b341;
+    --bad: #f87171;
+    --card-w: 150px;
+    --card-h: 148px;
+    --gap: 10px;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--fg); overflow: hidden; user-select: none; cursor: default;
+    font: 12px/1.35 "Segoe UI", system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    /* label row / card area / transport, with the music column spanning the first two */
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(152px, 34vw, 232px);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+
+  /* ---------------------------------------------------------------- header --- */
+  header {
+    grid-column: 1; grid-row: 1; overflow: hidden;
+    display: flex; align-items: center; gap: 8px; padding: 9px 11px 7px; min-width: 0;
+  }
+  .brand {
+    display: inline-flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 74px;
+    font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim);
+  }
+  .brand-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); transition: background .2s, box-shadow .2s; }
+  .dot.ok { background: var(--live); box-shadow: 0 0 6px rgba(74,222,128,.5); }
+  #status {
+    flex: 1 1 auto; min-width: 0; text-align: right;
+    font-size: 10px; color: var(--faint);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .toggle {
+    flex: 0 0 auto; font: inherit; font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase;
+    padding: 2px 7px; border-radius: 999px; cursor: pointer; white-space: nowrap;
+    background: transparent; border: 1px solid var(--line); color: var(--faint);
+    transition: background .15s, color .15s, border-color .15s;
+  }
+  .toggle:hover { color: var(--fg); border-color: #3a3a46; }
+  .toggle.on { background: var(--accent); border-color: transparent; color: #08131f; font-weight: 600; }
+  .toggle:focus-visible { outline: 2px solid rgba(127,179,255,.6); outline-offset: 1px; }
+
+  /* a narrow dock keeps the toggle and the counter, and drops the long label */
+  @media (max-width: 440px) {
+    .brand-txt { display: none; }
+    .brand { min-width: 0; }
+    .toggle { padding: 2px 6px; font-size: 9px; letter-spacing: .04em; }
+    header { gap: 6px; }
+    .count { padding: 2px 6px; }
+  }
+
+  /* ------------------------------------------------------------------ rail --- */
+  .middle { grid-column: 1; grid-row: 2; display: flex; min-height: 0; min-width: 0; }
+  .rail-wrap { position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; padding: 0 11px 8px; overflow: hidden; }
+
+  /* pinned music entries live in a box on the right of the dock, out of the grid */
+  .pinned {
+    grid-column: 2; grid-row: 1 / span 2;
+    display: flex; flex-direction: column; min-height: 0; min-width: 0;
+    padding: 0 10px 8px 11px; border-left: 1px solid var(--line);
+  }
+  .pinned[hidden] { display: none; }
+  /* the music column is a fixed track, so it has to be dropped when the box is hidden */
+  body.no-music { grid-template-columns: minmax(0, 1fr); }
+  .pinned-head {
+    font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim);
+    padding: 9px 0 7px; display: flex; align-items: center; gap: 6px; min-height: 0;
+  }
+  .pinned-head::after { content: ''; flex: 1 1 auto; height: 1px; background: var(--line); }
+  .icon.tiny { width: 18px; height: 18px; font-size: 10px; }
+
+  /* volume popover, shared by the video and music buttons */
+  .vol-pop {
+    position: fixed; z-index: 20; width: 168px; padding: 8px 9px 10px; border-radius: 8px;
+    background: #1b1b22; border: 1px solid var(--line); box-shadow: 0 10px 26px rgba(0,0,0,.6);
+  }
+  .vol-pop[hidden] { display: none; }
+  .vol-top {
+    display: flex; align-items: center; justify-content: space-between; margin-bottom: 7px;
+    font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--dim);
+  }
+  .vol-mute {
+    border: 0; background: transparent; color: var(--fg); font-size: 12px; line-height: 1;
+    padding: 2px 4px; border-radius: 4px; cursor: pointer;
+  }
+  .vol-mute:hover { background: #26262f; }
+  .vol-pop input[type=range] {
+    -webkit-appearance: none; appearance: none; width: 100%; height: 4px;
+    border-radius: 2px; background: #26262f; outline: none; cursor: pointer;
+  }
+  .vol-pop input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 11px; height: 11px; border-radius: 50%;
+    background: var(--accent); box-shadow: 0 0 0 2px #12161f; cursor: pointer;
+  }
+  .pin-list { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; min-height: 0; padding-bottom: 2px; }
+  .pin.playing { border-color: #4b7f4b; box-shadow: inset 0 0 0 1px #4b7f4b; }
+  .pin.playing .pin-ttl { color: #b9f0b9; }
+  .pin {
+    display: flex; align-items: center; gap: 6px; padding: 4px; cursor: pointer;
+    background: var(--card); border: 1px solid var(--line); border-radius: 7px;
+    transition: border-color .15s;
+  }
+  .pin:hover { border-color: #3a3a46; }
+  .pin.current { border-color: #3d5f8f; box-shadow: inset 0 0 0 1px #3d5f8f; }
+  .pin-thumb { position: relative; flex: 0 0 auto; width: 54px; height: 30px; border-radius: 4px; overflow: hidden; background: #0d0d12; }
+  .pin-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .pin-play {
+    position: absolute; inset: 0; margin: auto; width: 24px; height: 24px; padding: 0;
+    display: grid; place-items: center; border: 0; border-radius: 50%; cursor: pointer;
+    background: rgba(9,11,15,.7); color: #fff; font-size: 11px; line-height: 1;
+    opacity: 0; transition: opacity .12s, background .12s, transform .12s;
+  }
+  .pin-play:hover { transform: scale(1.08); }
+  .pin-play svg { width: 11px; height: 11px; fill: currentColor; display: none; }
+  .pin-play .i-play { display: block; }
+  .pin-play.is-playing .i-play { display: none; }
+  .pin-play.is-playing .i-pause { display: block; }
+  .pin:hover .pin-play, .pin.playing .pin-play { opacity: 1; }
+  .pin-play:hover { background: rgba(9, 11, 15, .88); color: #fff; }
+  .pin-meta { flex: 1 1 auto; min-width: 0; }
+  .pin-ttl { font-size: 10.5px; line-height: 1.2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pin-by { font-size: 9.5px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pin-x {
+    flex: 0 0 auto; border: 0; background: transparent; color: var(--faint);
+    font-size: 11px; line-height: 1; padding: 2px; cursor: pointer; border-radius: 4px;
+  }
+  .pin-x:hover { color: var(--bad); background: rgba(248,113,113,.12); }
+
+  /* wraps left-to-right, top-to-bottom; whatever does not fit is clipped and counted */
+  .rail {
+    display: flex; flex-wrap: wrap; gap: var(--gap);
+    align-content: flex-start; height: 100%; overflow: hidden;
+  }
+
+  .card {
+    position: relative; flex: 0 0 var(--card-w); width: var(--card-w); height: var(--card-h);
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+    background: var(--card); border: 1px solid var(--line); border-radius: 9px;
+    transition: border-color .2s, box-shadow .2s;
+  }
+  .card.current { border-color: #3d5f8f; box-shadow: inset 0 0 0 1px #3d5f8f; }
+
+  .thumb { position: relative; aspect-ratio: 16 / 9; flex: 0 0 auto; background: #0d0d12; }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; opacity: 0; transition: opacity .25s; }
+  .thumb img.loaded { opacity: 1; }
+  .nothumb { position: absolute; inset: 0; display: grid; place-items: center; color: #33333d; font-size: 17px; }
+
+  .play, .x, .music {
+    position: absolute; border: 0; padding: 0; cursor: pointer; color: #e9e9ef;
+    background: rgba(9,11,15,.72); display: grid; place-items: center;
+    transition: background .15s, color .15s, transform .15s;
+  }
+  .play { left: 6px; bottom: 6px; width: 26px; height: 26px; border-radius: 50%; }
+  .play svg { width: 13px; height: 13px; fill: currentColor; }
+  .play:hover { background: var(--accent); color: #0b1220; transform: scale(1.06); }
+  .x { right: 5px; top: 5px; width: 20px; height: 20px; border-radius: 6px; font-size: 11px; line-height: 1; }
+  .x:hover { background: var(--bad); color: #2a0b0b; }
+  .music { right: 6px; bottom: 6px; width: 24px; height: 24px; border-radius: 50%; font-size: 12px; line-height: 1; }
+  .music:hover { background: var(--accent); color: #0b1220; }
+  .card.music { border-color: #4b6b45; }
+
+  .meta { padding: 6px 8px 7px; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+  .ttl {
+    font-size: 11.5px; line-height: 1.28; word-break: break-word;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .by {
+    margin-top: 3px; font-size: 10.5px; color: var(--dim);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .by:empty { display: none; }
+  .card.err .ttl { color: var(--bad); }
+
+  /* counter: only rendered when the queue holds more items than the grid can show */
+  .count {
+    flex: 0 0 auto; font-size: 10.5px; padding: 2px 8px; border-radius: 999px;
+    background: rgba(127,179,255,.12); border: 1px solid rgba(127,179,255,.45);
+    color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .count[hidden] { display: none; }
+
+  .empty {
+    position: absolute; inset: 0 11px 8px; display: flex; align-items: center; justify-content: center;
+    border: 1px dashed #26262f; border-radius: 9px; color: var(--faint); font-size: 11.5px;
+  }
+  .empty[hidden] { display: none; }
+
+  /* ------------------------------------------------------------------ seek --- */
+  footer { grid-column: 1 / -1; grid-row: 3; display: flex; align-items: center; gap: 7px; padding: 0 11px 9px; }
+  .icon {
+    flex: 0 0 auto; width: 22px; height: 22px; border: 0; border-radius: 5px; background: transparent;
+    color: var(--dim); cursor: pointer; font-size: 12px; line-height: 1;
+    transition: background .12s, color .12s;
+  }
+  .icon:hover:not(:disabled) { color: var(--fg); background: #20202a; }
+  .icon:disabled { opacity: .4; cursor: default; }
+  .t { flex: 0 0 auto; min-width: 30px; font-size: 10.5px; color: var(--dim);
+       font-variant-numeric: tabular-nums; text-align: center; }
+  .seek { flex: 1 1 auto; height: 20px; display: flex; align-items: center; cursor: pointer; touch-action: none; }
+  .seek.disabled { cursor: default; opacity: .45; }
+  .track { position: relative; width: 100%; height: 4px; border-radius: 2px; background: #26262f; }
+  .fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; border-radius: 2px; background: var(--accent); }
+  .knob {
+    position: absolute; top: 50%; left: 0; width: 9px; height: 9px; border-radius: 50%; background: #fff;
+    transform: translate(-50%,-50%); box-shadow: 0 0 0 2px #12161f; opacity: 0; transition: opacity .15s;
+  }
+  .seek:hover .knob, .seek.drag .knob { opacity: 1; }
+
+  /* --------------------------------------------------------------- overlays --- */
+  .banner {
+    position: absolute; left: 11px; right: 11px; top: 0; z-index: 5; pointer-events: none;
+    padding: 7px 9px; border-radius: 7px; font-size: 11px; line-height: 1.35;
+    background: #241d0d; border: 1px solid #4a3a12; color: var(--warn);
+    opacity: 0; transform: translateY(-6px); transition: opacity .18s, transform .18s;
+  }
+  .banner.show { opacity: 1; transform: none; }
+  .banner.warn { background: #2a1213; border-color: #4c1d1f; color: var(--bad); }
+
+  .flash {
+    position: fixed; left: 50%; bottom: 42px; transform: translate(-50%, 6px); z-index: 6; pointer-events: none;
+    padding: 4px 10px; border-radius: 999px; font-size: 11px; max-width: 88%;
+    background: #20202a; border: 1px solid var(--line); color: var(--fg);
+    opacity: 0; transition: opacity .16s, transform .16s;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .flash.on { opacity: 1; transform: translate(-50%, 0); }
+  .flash.bad { background: #2a1213; border-color: #4c1d1f; color: var(--bad); }
+
+  body.offline .rail, body.offline footer { opacity: .5; }
+</style>
+</head>
+<body class="no-music">
+
+<header>
+  <span class="brand"><span class="dot" id="dot"></span><span class="brand-txt">request queue</span></span>
+  <button class="toggle" id="auto" type="button" aria-pressed="false"
+          title="Autoplay: start the next video when the playing one is dismissed">autoplay</button>
+  <span class="count" id="count" hidden>+0</span>
+</header>
+
+<div class="middle">
+  <div class="rail-wrap" id="railWrap">
+    <div class="banner" id="banner"></div>
+    <div class="rail" id="rail"></div>
+    <div class="empty" id="empty">nothing queued yet</div>
+  </div>
+</div>
+
+<aside class="pinned" id="pinned" hidden>
+  <div class="pinned-head">music
+    <button class="icon tiny" id="musicVolBtn" title="Music volume">🔊</button>
+  </div>
+  <div class="pin-list" id="pinList"></div>
+</aside>
+
+<footer>
+  <button class="icon" id="volBtn" title="Video volume (M mutes)">🔊</button>
+  <span class="t" id="tpos">0:00</span>
+  <div class="seek" id="seek" role="slider" aria-label="Seek"
+       aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+    <div class="track"><div class="fill" id="fill"></div><div class="knob" id="knob"></div></div>
+  </div>
+  <span class="t" id="tdur">0:00</span>
+</footer>
+
+<div class="flash" id="flash"></div>
+
+<div class="vol-pop" id="volPop" hidden>
+  <div class="vol-top"><span id="volLabel">video</span><button id="volMute" class="vol-mute" title="mute">🔊</button></div>
+  <input type="range" id="volRange" min="0" max="100" step="1" value="100" aria-label="Volume">
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const $ = id => document.getElementById(id);
+  const PORTS = Array.from({ length: 12 }, (_, i) => 8765 + i);
+  const CARD_W = 150, CARD_H = 148, GAP = 10;
+  const ICON_PLAY = 'M8 5v14l11-7z';
+  const ICON_PAUSE = 'M6 5h4v14H6zm8 0h4v14h-4z';
+
+  const el = {
+    dot: $('dot'), banner: $('banner'),
+    railWrap: $('railWrap'), rail: $('rail'), count: $('count'), empty: $('empty'),
+    pinned: $('pinned'), pinList: $('pinList'), musicVolBtn: $('musicVolBtn'),
+    volBtn: $('volBtn'), auto: $('auto'), tpos: $('tpos'), tdur: $('tdur'),
+    volPop: $('volPop'), volRange: $('volRange'), volMute: $('volMute'), volLabel: $('volLabel'),
+    seek: $('seek'), fill: $('fill'), knob: $('knob'), flash: $('flash'),
+  };
+  document.documentElement.style.setProperty('--card-w', CARD_W + 'px');
+  document.documentElement.style.setProperty('--card-h', CARD_H + 'px');
+  document.documentElement.style.setProperty('--gap', GAP + 'px');
+
+  let port = null;
+  let queue = { version: -1, count: 0, current: null, items: [] };
+  let player = null;            // the source's last reported state
+  let allPlayers = [];          // every connected source (to spot duplicates)
+  let stateAt = 0;              // when that report arrived (for smooth interpolation)
+  let pendingSeek = null;
+  let pendingUntil = 0;
+  let dragging = false;
+  let dragFrac = 0;
+  let lastSent = null;          // {seq, action, at} - did the source pick it up?
+
+  // ------------------------------------------------------------- plumbing ---
+  const url = path => `http://127.0.0.1:${port}${path}`;
+
+  function fetchTimeout(u, ms, opts) {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), ms);
+    return fetch(u, Object.assign({ cache: 'no-store', signal: ctrl.signal }, opts || {}))
+      .finally(() => clearTimeout(t));
+  }
+
+  async function findPort() {
+    if (port) {
+      try { const r = await fetchTimeout(url('/health'), 1200); if (r.ok) return port; } catch (e) {}
+      port = null;
+    }
+    await Promise.all(PORTS.map(async p => {
+      if (port) return;
+      try {
+        const r = await fetchTimeout(`http://127.0.0.1:${p}/health`, 900);
+        if (r.ok) port = p;            // r.ok is enough - /health is ours
+      } catch (e) {}
+    }));
+    return port;
+  }
+
+  async function post(path, payload) {
+    if (!port) return null;
+    try {
+      const r = await fetchTimeout(url(path), 5000, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },   // safelisted -> no CORS preflight
+        body: JSON.stringify(payload || {}),
+      });
+      return await r.json();
+    } catch (e) { flash('resolver offline', true); return null; }
+  }
+
+  async function getJson(path) {
+    if (!port) return null;
+    try { return await (await fetchTimeout(url(path), 5000)).json(); }
+    catch (e) { flash('resolver offline', true); return null; }
+  }
+
+  async function send(action, value, quiet) {
+    const res = await post('/api/cmd', { action, value, target: 'all' });
+    if (!res) return;
+    if (res.seq) lastSent = { seq: res.seq, action, at: performance.now() };
+    if (quiet) { setTimeout(refresh, 180); return; }
+    const shown = action === 'seek' ? fmt(value)
+      : action === 'seekrel' ? (value > 0 ? '+' : '−') + Math.abs(value) + 's'
+      : (value !== undefined && value !== null && !['toggle', 'mute', 'music'].includes(action)) ? String(value) : '';
+    if (!player) flash((action + ' ' + shown).trim() + ' — no source, held for 60s', true);
+    else flash(action + (shown ? ' ' + shown : ''));
+    setTimeout(refresh, 180);
+  }
+
+  async function refresh() {
+    if (!port && !(await findPort())) { setOffline(true); return; }
+    setOffline(false);
+    try {
+      const [qRes, sRes] = await Promise.all([
+        fetchTimeout(url('/api/queue'), 3000),
+        fetchTimeout(url('/api/state'), 3000),
+      ]);
+      queue = await qRes.json();
+      const st = await sRes.json();
+      const players = st.players || [];
+      allPlayers = players;
+      player = players.length ? players[0] : null;
+      stateAt = performance.now();
+      render();
+    } catch (e) { setOffline(true); }
+  }
+
+  function setOffline(off) {
+    document.body.classList.toggle('offline', off);
+    el.banner.classList.toggle('show', off);
+    el.banner.classList.remove('warn');
+    if (off) el.banner.innerHTML = 'Resolver not running — double-click <b>start-resolver.bat</b>. Reconnecting…';
+    if (off) {
+      el.dot.className = 'dot';
+      el.rail.innerHTML = '';
+      railKeys = '';
+      el.empty.hidden = false;
+      el.empty.textContent = 'offline';
+      el.count.hidden = true;
+    }
+  }
+
+  function flash(text, bad) {
+    el.flash.textContent = text;
+    el.flash.className = 'flash on' + (bad ? ' bad' : '');   // keep the base class: it carries the styles
+    clearTimeout(flash._t);
+    flash._t = setTimeout(() => { el.flash.className = 'flash'; }, 1600);
+  }
+
+  // a rejected API call has to be impossible to miss - say it in the banner, not the footer
+  let bannerTimer = null;
+  function bannerError(text) {
+    el.banner.innerHTML = '⚠ ' + String(text).replace(/[<>&]/g, '');
+    el.banner.classList.add('show', 'warn');
+    clearTimeout(bannerTimer);
+    bannerTimer = setTimeout(() => {
+      el.banner.classList.remove('warn');
+      if (!document.body.classList.contains('offline')) el.banner.classList.remove('show');
+    }, 8000);
+  }
+
+  // ---------------------------------------------------------------- cards ---
+  function fmt(s) {
+    s = Math.max(0, Math.floor(s || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+    return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0');
+  }
+
+  const cur = () => (queue && queue.current) || null;
+  const dur = () => (player && player.dur) || (cur() && cur().duration) || 0;
+
+  function capacity() {
+    const w = el.rail.clientWidth || 320;
+    const h = el.rail.clientHeight || CARD_H;
+    const cols = Math.max(1, Math.floor((w + GAP) / (CARD_W + GAP)));
+    const rows = Math.max(1, Math.floor((h + GAP) / (CARD_H + GAP)));
+    return { cols, rows, cap: cols * rows };
+  }
+
+  const keyOf = item => item.uid || item.id;
+
+  function makeCard(item) {
+    const card = document.createElement('article');
+    card.className = 'card';
+    card.dataset.key = keyOf(item);
+    card.dataset.id = item.id;
+    card.innerHTML =
+      '<div class="thumb"><div class="nothumb">▢</div><img alt="">' +
+        '<button class="play" title="play"><svg viewBox="0 0 24 24"><path d="' + ICON_PLAY + '"/></svg></button>' +
+        '<button class="x" title="discard">✕</button>' +
+        '<button class="music" title="music mode: audio only, quieter">♪</button></div>' +
+      '<div class="meta"><div class="ttl"></div><div class="by"></div></div>';
+    const img = card.querySelector('img');
+    img.addEventListener('load', () => {
+      img.classList.add('loaded');
+      card.querySelector('.nothumb').style.display = 'none';
+    }, { once: true });
+    img.addEventListener('error', () => { card.querySelector('.nothumb').style.display = 'grid'; });
+    img.src = url(`/thumb?id=${encodeURIComponent(item.id)}`);
+    return card;
+  }
+
+  // Cards are laid out in queue order, left to right and then top to bottom (flex-wrap).
+  // The DOM is only touched when the visible set or its order changes - rebuilding it on
+  // every status tick was what made cards jump and flicker while a video was playing.
+  let railKeys = '';
+  const settle = card => { card.style.transition = ''; card.style.transform = ''; };
+
+  function syncRail(items) {
+    const currentId = cur() ? cur().id : null;
+    const keys = items.map(keyOf).join('|');
+
+    if (keys !== railKeys) {
+      const now = performance.now();
+      const moving = c => now - (c._anim || 0) < 380;          // mid-entrance: do not re-measure
+      const before = new Map();
+      [...el.rail.children].forEach(c => {
+        if (!moving(c)) before.set(c.dataset.key, c.getBoundingClientRect());
+      });
+
+      const keep = new Set(items.map(keyOf));
+      [...el.rail.children].forEach(c => { if (!keep.has(c.dataset.key)) c.remove(); });
+
+      const existing = new Map([...el.rail.children].map(c => [c.dataset.key, c]));
+      const fresh = [];
+      items.forEach(item => {
+        const k = keyOf(item);
+        let card = existing.get(k);
+        if (!card) { card = makeCard(item); existing.set(k, card); fresh.push(card); }
+        el.rail.appendChild(card);                             // appendChild also reorders
+      });
+      railKeys = keys;
+
+      // existing cards glide from their old slot to the new one (both axes: rows can change)
+      [...el.rail.children].forEach(card => {
+        if (fresh.indexOf(card) !== -1 || moving(card)) return;
+        const prev = before.get(card.dataset.key);
+        if (!prev) return;
+        const now2 = card.getBoundingClientRect();
+        const dx = prev.left - now2.left, dy = prev.top - now2.top;
+        if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
+        card.style.transition = 'none';
+        card.style.transform = `translate(${dx}px, ${dy}px)`;
+        requestAnimationFrame(() => {
+          card.style.transition = 'transform 300ms cubic-bezier(.22,.61,.36,1)';
+          card.style.transform = '';
+          card._anim = performance.now();
+          setTimeout(() => settle(card), 340);
+        });
+      });
+
+      // new cards slide in from the right; a transition, not a keyframe animation, so a
+      // card can never be left invisible if the animation is skipped
+      fresh.forEach(card => {
+        card._anim = performance.now();
+        card.style.opacity = '0';
+        card.style.transform = 'translateX(64px) scale(.96)';
+      });
+      if (fresh.length) {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          fresh.forEach(card => {
+            card.style.transition = 'opacity 240ms ease, transform 320ms cubic-bezier(.22,.61,.36,1)';
+            card.style.opacity = '';
+            card.style.transform = '';
+            setTimeout(() => settle(card), 360);
+          });
+        }));
+      }
+    }
+
+    // cheap content patch on every render (no layout work, no movement)
+    const byId = new Map([...el.rail.children].map(c => [c.dataset.key, c]));
+    items.forEach(item => {
+      const card = byId.get(keyOf(item));
+      if (!card) return;
+      const isCurrent = item.id === currentId;
+      const playing = isCurrent && player && (player.state === 'playing' || player.playing);
+      card.classList.toggle('current', isCurrent);
+      card.classList.toggle('err', item.state === 'error');
+      const ttl = item.title || item.id;
+      if (card.querySelector('.ttl').textContent !== ttl) card.querySelector('.ttl').textContent = ttl;
+      const by = item.by ? 'by ' + item.by : (item.state === 'pending' ? 'resolving…' : '');
+      const byEl = card.querySelector('.by');
+      if (byEl.textContent !== by) byEl.textContent = by;
+      byEl.title = item.by || '';
+      const d = playing ? ICON_PAUSE : ICON_PLAY;
+      const path = card.querySelector('.play svg path');
+      if (path.getAttribute('d') !== d) path.setAttribute('d', d);
+      card.querySelector('.play').title = isCurrent ? (playing ? 'pause' : 'play') : 'play this now';
+    });
+  }
+
+  // ---------------------------------------------------------- pinned music ---
+  let pinKeys = '';
+
+  function makePin(entry) {
+    const row = document.createElement('div');
+    row.className = 'pin';
+    row.dataset.key = entry.uid || entry.id;
+    row.dataset.id = entry.id;
+    row.innerHTML =
+      '<div class="pin-thumb"><img alt=""><button class="pin-play" title="play">' +
+        '<svg class="i-play" viewBox="0 0 12 12"><path d="M3.2 1.4 10 6l-6.8 4.6z"/></svg>' +
+        '<svg class="i-pause" viewBox="0 0 12 12"><rect x="2.4" y="1.6" width="2.7" height="8.8"/>' +
+        '<rect x="6.9" y="1.6" width="2.7" height="8.8"/></svg>' +
+      '</button></div>' +
+      '<div class="pin-meta"><div class="pin-ttl"></div><div class="pin-by"></div></div>' +
+      '<button class="pin-x" title="dismiss">✕</button>';
+    const img = row.querySelector('img');
+    img.style.visibility = 'hidden';
+    img.addEventListener('load', () => { img.style.visibility = 'visible'; }, { once: true });
+    img.src = url(`/thumb?id=${encodeURIComponent(entry.id)}`);
+    return row;
+  }
+
+  function syncPinned(items) {
+    el.pinned.hidden = items.length === 0;
+    document.body.classList.toggle('no-music', el.pinned.hidden);
+    const curUid = cur() ? cur().uid : null;
+    const keys = items.map(i => i.uid || i.id).join('|');
+
+    if (keys !== pinKeys) {
+      pinKeys = keys;
+      el.pinList.innerHTML = '';
+      items.forEach(entry => el.pinList.appendChild(makePin(entry)));
+    }
+
+    // patch on every render: a title arrives a moment after the request, and the
+    // playing row moves as the queue advances
+    items.forEach((entry, i) => {
+      const row = el.pinList.children[i];
+      if (!row) return;
+      row.classList.toggle('current', (entry.uid || entry.id) === curUid);
+      const key = entry.uid || entry.id;
+      const isMusicRow = !!player && player.music === key;
+      row.classList.toggle('playing', isMusicRow);
+      const btn = row.querySelector('.pin-play');
+      if (btn) {
+        // the glyphs are svg: the old ⏸/▶ characters were drawn by the emoji font as a
+        // blue rounded square, which read as a blue box on the card
+        btn.classList.toggle('is-playing', isMusicRow && !player.musicPaused);
+        btn.title = isMusicRow ? (player.musicPaused ? 'resume music' : 'pause music')
+                               : 'play this in the background';
+      }
+      row.title = (entry.title || entry.id) + (entry.by ? ' — by ' + entry.by : '');
+      const ttl = entry.title || entry.id;
+      const ttlEl = row.querySelector('.pin-ttl');
+      if (ttlEl.textContent !== ttl) ttlEl.textContent = ttl;
+      const by = entry.by ? 'by ' + entry.by : '';
+      const byEl = row.querySelector('.pin-by');
+      if (byEl.textContent !== by) byEl.textContent = by;
+    });
+  }
+
+  // ---------------------------------------------------------------- render ---
+  function position() {
+    if (!player) return 0;
+    if (dragging) return dragFrac * dur();
+    if (pendingSeek !== null && performance.now() < pendingUntil) return pendingSeek;
+    if (pendingSeek !== null) pendingSeek = null;
+    const t = (player.pos || 0) + (player.playing ? (performance.now() - stateAt) / 1000 : 0);
+    return Math.max(0, Math.min(t, dur() || t));
+  }
+
+  // the transport bar is redrawn every frame while playing; everything else only when
+  // something actually changed, so the cards never move or repaint for no reason
+  function renderProgress() {
+    const p = position(), d = dur();
+    const canSeek = !!player && d > 0;
+    el.seek.classList.toggle('disabled', !canSeek);
+    const frac = d ? Math.min(1, Math.max(0, p / d)) : 0;
+    el.fill.style.width = (frac * 100).toFixed(3) + '%';
+    el.knob.style.left = (frac * 100).toFixed(3) + '%';
+    el.tpos.textContent = fmt(p);
+    el.tdur.textContent = d ? fmt(d) : '0:00';
+    el.seek.setAttribute('aria-valuenow', String(Math.round(frac * 100)));
+
+    const vidMuted = !player || !!player.muted || (player && player.vol === 0);
+    const musMuted = !!queue.musicMuted || !(queue.musicVolume > 0);
+    const vidIcon = vidMuted ? '🔇' : '🔊';
+    const musIcon = musMuted ? '🔇' : '🔊';
+    if (el.volBtn.textContent !== vidIcon) el.volBtn.textContent = vidIcon;
+    el.volBtn.disabled = !player;
+    if (el.musicVolBtn.textContent !== musIcon) el.musicVolBtn.textContent = musIcon;
+    syncVolPop();
+
+    const auto = !!queue.autoplay;
+    if (el.auto.classList.contains('on') !== auto) {      // runs every frame: only touch the DOM on change
+      el.auto.classList.toggle('on', auto);
+      el.auto.setAttribute('aria-pressed', String(auto));
+    }
+  }
+
+  function render() {
+    const item = cur();
+    const all = (queue.items && queue.items.length) ? queue.items : [];
+    const pinned = all.filter(i => i.music);
+    const plain = all.filter(i => !i.music);
+    const visible = plain.slice(0, capacity().cap);
+
+    if (all.length) {
+      el.empty.hidden = plain.length > 0;
+      syncRail(visible);
+      if (!plain.length) { el.rail.innerHTML = ''; railKeys = ''; }
+    } else {
+      el.empty.hidden = false;
+      el.empty.textContent = port ? 'nothing queued yet' : 'offline';
+      if (el.rail.children.length) { el.rail.innerHTML = ''; railKeys = ''; }
+    }
+
+    syncPinned(pinned);
+
+    // the counter only exists when the queue holds more than the grid can show
+    const extra = Math.max(0, plain.length - visible.length);
+    el.count.hidden = extra <= 0;
+    if (extra > 0) el.count.textContent = '+' + extra;
+
+    const st = player ? (player.state || (player.playing ? 'playing' : 'ready')) : '';
+    el.dot.className = 'dot' + (st === 'playing' ? ' ok' : '');
+
+    renderProgress();
+
+    // the source's own error, if any, still surfaces as a flash rather than a status line
+    const err = (player && player.error) || (item && item.error) || '';
+    if (err && !render._errShown) { render._errShown = true; flash('⚠ ' + err.slice(0, 60), true); }
+    if (!err) render._errShown = false;
+
+    // a command the source never confirmed still warns, it just is not printed permanently
+    if (lastSent && !lastSent.warned && port) {
+      const seen = player && player.cmd && Number(player.cmd.seq) >= lastSent.seq;
+      const busy = !player || player.state === 'loading';
+      if (!seen && !busy && performance.now() - lastSent.at > 4000) {
+        lastSent.warned = true;
+        flash('source ignored ' + lastSent.action + ' — reload the source', true);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ seek ---
+  function fracFromEvent(ev) {
+    const r = el.seek.getBoundingClientRect();
+    return Math.min(1, Math.max(0, (ev.clientX - r.left) / Math.max(1, r.width)));
+  }
+
+  el.seek.addEventListener('pointerdown', ev => {
+    if (!dur() || !player) return;
+    dragging = true;
+    el.seek.classList.add('drag');
+    try { el.seek.setPointerCapture(ev.pointerId); } catch (e) {}
+    dragFrac = fracFromEvent(ev);
+    render();
+    ev.preventDefault();
+  });
+  el.seek.addEventListener('pointermove', ev => {
+    if (dragging) { dragFrac = fracFromEvent(ev); render(); }
+  });
+  el.seek.addEventListener('pointerup', ev => {
+    if (!dragging) return;
+    dragging = false;
+    el.seek.classList.remove('drag');
+    const t = fracFromEvent(ev) * dur();
+    pendingSeek = t;
+    pendingUntil = performance.now() + 1200;
+    if (player) player.pos = t;
+    stateAt = performance.now();
+    send('seek', Math.round(t * 10) / 10);
+    render();
+  });
+  el.seek.addEventListener('pointercancel', () => { dragging = false; el.seek.classList.remove('drag'); });
+
+  // -------------------------------------------------------------- card acts ---
+  el.rail.addEventListener('click', async ev => {
+    const card = ev.target.closest('.card');
+    if (!card) return;
+    const uid = card.dataset.key;
+    const id = card.dataset.id || uid;
+    const isCurrent = !!(cur() && keyOf(cur()) === uid);
+    const label = (card.querySelector('.ttl').textContent || id).slice(0, 24);
+
+    if (ev.target.closest('.play')) {
+      if (isCurrent) { send('toggle'); return; }
+      const res = await getJson(`/api/queue/select?uid=${encodeURIComponent(uid)}`);
+      if (!res || !res.ok) { flash((res && res.error) || 'could not select that item', true); return; }
+      flash('playing ' + label);
+      setTimeout(() => send('play'), 150);
+      return;
+    }
+
+    if (ev.target.closest('.music')) {
+      const on = !!(cur() && cur().uid === uid && cur().music);
+      const res = await getJson(`/api/queue/music?uid=${encodeURIComponent(uid)}&on=${on ? 0 : 1}`);
+      if (res && res.ok) flash(on ? 'music off' : 'music mode: ' + label);
+      else flash((res && res.error) || 'could not change that item', true);
+      return;
+    }
+
+    if (ev.target.closest('.x')) {
+      const res = isCurrent
+        ? await post('/api/queue/dismiss', {})
+        : await getJson(`/api/queue/remove?uid=${encodeURIComponent(uid)}`);
+      if (res && res.ok) flash('discarded ' + label);
+      else if (res && res.error) flash(res.error, true);
+      setTimeout(refresh, 120);
+    }
+  });
+
+  el.pinList.addEventListener('click', async ev => {
+    const row = ev.target.closest('.pin');
+    if (!row) return;
+    const uid = row.dataset.key;
+
+    if (ev.target.closest('.pin-x')) {
+      // the ✕ on a music card dismisses the request, exactly like the ✕ on a queue card;
+      // it used to unpin it, which dropped the entry back into the queue row
+      const res = await getJson(`/api/queue/remove?uid=${encodeURIComponent(uid)}`);
+      if (res && res.ok) flash('dismissed');
+      return;
+    }
+
+    if (ev.target.closest('.pin-play')) {
+      const playing = !!player && player.music === uid;
+      if (playing) send(player.musicPaused ? 'musicplay' : 'musicpause', null, true);
+      else send('music', uid, true);
+      return;
+    }
+    // clicking a pinned entry only retargets the background channel; the video on
+    // stream keeps playing exactly as it was
+    send('music', uid);
+  });
+
+  // one popover, used by both sound buttons: it always edits one channel at a time
+  let volKind = null;               // 'video' | 'music'
+  let volDragging = false;
+  let volTimer = null;
+
+  function syncVolPop() {
+    if (!volKind || volDragging) return;
+    const pct = volKind === 'music'
+      ? Math.round((queue.musicVolume !== undefined ? queue.musicVolume : 0.67) * 100)
+      : Math.round(((player && typeof player.vol === 'number') ? player.vol : 1) * 100);
+    const muted = volKind === 'music' ? !!queue.musicMuted : !!(player && player.muted);
+    el.volLabel.textContent = volKind === 'music' ? 'music' : 'video';
+    if (el.volRange.value !== String(pct)) el.volRange.value = String(pct);
+    el.volMute.textContent = muted ? '🔇' : '🔊';
+    el.volMute.title = muted ? 'unmute' : 'mute';
+  }
+
+  function openVolPop(kind, btn) {
+    if (volKind === kind && !el.volPop.hidden) { closeVolPop(); return; }
+    volKind = kind;
+    el.volPop.hidden = false;
+    const r = btn.getBoundingClientRect();
+    const width = 168;
+    el.volPop.style.left = Math.max(6, Math.min(r.left, innerWidth - width - 6)) + 'px';
+    // above the button when there is room (the footer one), otherwise below it (the music
+    // box sits at the top, where a popover would open off-screen)
+    const height = el.volPop.offsetHeight || 62;
+    if (r.top > height + 12) {
+      el.volPop.style.top = '';
+      el.volPop.style.bottom = (innerHeight - r.top + 6) + 'px';
+    } else {
+      el.volPop.style.bottom = '';
+      el.volPop.style.top = Math.min(innerHeight - height - 6, r.bottom + 6) + 'px';
+    }
+    syncVolPop();
+  }
+
+  function closeVolPop() { el.volPop.hidden = true; volKind = null; }
+
+  el.volBtn.addEventListener('click', ev => { ev.stopPropagation(); openVolPop('video', el.volBtn); });
+  el.musicVolBtn.addEventListener('click', ev => { ev.stopPropagation(); openVolPop('music', el.musicVolBtn); });
+
+  el.volRange.addEventListener('pointerdown', () => { volDragging = true; });
+  el.volRange.addEventListener('pointerup', () => { volDragging = false; });
+  el.volRange.addEventListener('input', () => {
+    const pct = Number(el.volRange.value);
+    clearTimeout(volTimer);
+    volTimer = setTimeout(async () => {
+      if (volKind === 'music') {
+        const res = await getJson(`/api/music/volume?vol=${(pct / 100).toFixed(3)}`);
+        if (res && res.ok) queue.musicVolume = res.musicVolume;
+      } else {
+        await send('vol', pct / 100, true);
+      }
+    }, 130);
+  });
+
+  el.volMute.addEventListener('click', async () => {
+    if (volKind === 'music') {
+      const want = !queue.musicMuted;
+      const res = await getJson(`/api/music/volume?mute=${want ? 1 : 0}`);
+      if (res && res.ok) queue.musicMuted = res.musicMuted;
+    } else {
+      await send('mute', !(player && player.muted), true);
+    }
+    setTimeout(syncVolPop, 350);
+  });
+
+  document.addEventListener('pointerdown', ev => {
+    if (el.volPop.hidden) return;
+    if (el.volPop.contains(ev.target)) return;
+    if (ev.target.closest('#volBtn') || ev.target.closest('#musicVolBtn')) return;
+    closeVolPop();
+  });
+
+  el.auto.addEventListener('click', async () => {
+    const want = !queue.autoplay;
+    const res = await getJson(`/api/autoplay?on=${want ? 1 : 0}`);
+    if (res && res.ok) {
+      queue.autoplay = !!res.autoplay;
+      flash('autoplay ' + (res.autoplay ? 'on' : 'off'));
+      render();
+    } else {
+      flash('could not change autoplay', true);
+    }
+  });
+
+  document.addEventListener('keydown', ev => {
+    if (ev.target && /input|select|textarea/i.test(ev.target.tagName)) return;
+    const live = !!cur();
+    if (ev.code === 'Space') { ev.preventDefault(); if (live) send('toggle'); }
+    else if (ev.key === 'ArrowLeft') { ev.preventDefault(); if (live) send('seekrel', ev.shiftKey ? -30 : -5); }
+    else if (ev.key === 'ArrowRight') { ev.preventDefault(); if (live) send('seekrel', ev.shiftKey ? 30 : 5); }
+    else if (ev.key.toLowerCase() === 'r') { if (live) send('restart'); }
+    else if (ev.key.toLowerCase() === 'm') {
+      // M toggles the video channel, same as the sound button
+      send('mute', !(player && player.muted), true);
+      setTimeout(syncVolPop, 300);
+    }
+    else if (ev.key.toLowerCase() === 'x') {
+      if (live) post('/api/queue/dismiss', {}).then(() => setTimeout(refresh, 120));
+    }
+  });
+
+  // ------------------------------------------------------------------ push ---
+  // One SSE connection instead of polling: the resolver pushes queue + player state,
+  // so the console stays quiet and the dock reacts the instant a video is queued.
+  let evtSource = null;
+  let sseOpen = false;
+  let lastHeard = 0;
+
+  function startEvents() {
+    if (!port) return;
+    if (typeof EventSource === 'undefined') { setInterval(refresh, 1000); return; }
+    if (evtSource) { try { evtSource.close(); } catch (e) {} }
+    evtSource = new EventSource(url('/api/events?role=dock'));
+    evtSource.onopen = () => { sseOpen = true; setOffline(false); };
+    evtSource.addEventListener('hello', () => { sseOpen = true; setOffline(false); });
+    evtSource.addEventListener('queue', ev => {
+      try { queue = JSON.parse(ev.data); } catch (e) { return; }
+      render();
+    });
+    evtSource.addEventListener('state', ev => {
+      lastHeard = Date.now();
+      let j;
+      try { j = JSON.parse(ev.data); } catch (e) { return; }
+      reloadDock(j.build);                     // second chance: the heartbeat carries it too
+      allPlayers = j.players || [];
+      player = allPlayers.length ? allPlayers[0] : null;
+      stateAt = performance.now();
+      render();
+    });
+    evtSource.addEventListener('ping', ev => {
+      lastHeard = Date.now();
+      let j = {};
+      try { j = JSON.parse(ev.data); } catch (e) { return; }
+      reloadDock(j.build);
+    });
+
+    evtSource.addEventListener('build', ev => {
+      // pushed by the resolver the moment a served file changes: no timer, so CEF
+      // throttling a background dock cannot delay it
+      let j = {};
+      try { j = JSON.parse(ev.data); } catch (e) { return; }
+      reloadDock(j.build);
+    });
+    evtSource.addEventListener('notice', ev => {
+      let n;
+      try { n = JSON.parse(ev.data); } catch (e) { return; }
+      flash(n.text || 'notice', n.level === 'error');
+      if (n.level === 'error') bannerError(n.text || 'API call rejected');
+    });
+    evtSource.onerror = () => { sseOpen = false; };
+  }
+
+  // ------------------------------------------------------------------ loop ---
+  function tick() {
+    if (player && player.playing) renderProgress();
+    requestAnimationFrame(tick);
+  }
+
+  // a stream that is open but silent is the failure mode that used to need a manual
+  // refresh: the resolver pings every 10s, so 25s of nothing means the socket is dead
+  setInterval(() => {
+    if (!sseOpen) return;
+    if (Date.now() - lastHeard > 25000) {
+      try { evtSource.close(); } catch (e) {}
+      sseOpen = false;
+      startEvents();
+    }
+  }, 10000);
+
+  let reloading = false;
+  function reloadDock(build) {
+    if (reloading || !build) return;
+    const mine = String(window.YTRQ_BUILD || '');
+    if (!mine || mine.charAt(0) === '{' || String(build) === mine) return;
+    reloading = true;
+    console.warn('[Request-Queue] new build', build, '- reloading dock');
+    try { location.reload(); }
+    catch (e) { location.href = location.pathname + '?b=' + build; }
+  }
+
+  async function checkBuild() {
+    const p = port || await findPort();
+    if (!p) return;
+    try {
+      const r = await fetchTimeout(`http://127.0.0.1:${p}/health`, 4000);
+      const j = await r.json();
+      if (!j.build) {
+        el.banner.innerHTML = 'The resolver is an <b>older build</b> — close its window and run <b>start-resolver.bat</b> again.';
+        el.banner.classList.add('show');
+        return;
+      }
+      const mine = String(window.YTRQ_BUILD || '');
+      if (!/^\d+$/.test(mine) || mine === String(j.build)) return;
+      const u = new URL(location.href);
+      u.searchParams.set('b', j.build);
+      location.replace(u.toString());
+    } catch (e) { /* offline */ }
+  }
+
+  // the rail width decides how many cards fit, so re-render when the dock is resized
+  let resizeTimer = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(render, 120);
+  });
+
+  (async () => {
+    await findPort();
+    setOffline(!port);
+    await refresh();                 // snapshot first in case SSE is unavailable
+    startEvents();
+    setInterval(checkBuild, 10000);
+    checkBuild();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) checkBuild(); });
+    window.addEventListener('focus', checkBuild);
+    setInterval(() => {
+      if (sseOpen) return;
+      findPort().then(p => {
+        if (p) { refresh(); startEvents(); }
+        else setOffline(true);
+      });
+    }, 3000);
+    requestAnimationFrame(tick);
+  })();
+
+  window.ytrqDock = {
+    send, refresh,
+    state: () => ({ port, queue, player, cards: el.rail.children.length, ...capacity() }),
+  };
+})();
+</script>
+</body>
+</html>

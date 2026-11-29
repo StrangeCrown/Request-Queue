@@ -1,0 +1,946 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Request-Queue</title>
+<script>window.YTRQ_BUILD = '{{BUILD}}';</script>
+<style>
+  :root { color-scheme: dark; }
+  /* transparent until a video is playing or paused: a queued-but-unplayed item stays hidden */
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: transparent; cursor: none; }
+  body.bg-black { background: #000; }
+  #stage { position: fixed; inset: 0; }
+  video {
+    position: absolute; inset: 0; width: 100%; height: 100%; display: block;
+    background: transparent; object-fit: contain; opacity: 0;
+    transition: opacity .12s linear; pointer-events: none;
+  }
+  body.bg-black video { background: #000; }
+  body.live video { opacity: 1; }
+  /* music mode: the entry plays audio only - nothing of it reaches the stream */
+  body.music video { opacity: 0 !important; }
+
+  /* debug-only chrome - never visible on stream unless ?debug=1 */
+  #panel {
+    position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    font: 15px/1.5 "Segoe UI", system-ui, sans-serif; padding: 32px; box-sizing: border-box;
+    background: #0b0b0f; color: #e8e8ef; text-align: center; cursor: default;
+  }
+  #panel.show { display: flex; }
+  #panel .card { max-width: 620px; }
+  #panel h1 { font-size: 17px; margin: 0 0 10px; font-weight: 600; }
+  #panel p { margin: 0 0 14px; color: #a9a9b8; }
+  #panel code { background: #1b1b23; padding: 2px 6px; border-radius: 5px; font-size: 13px; color: #d6d6e2; }
+  #panel .err { color: #ff8d94; font-family: Consolas, monospace; font-size: 13px;
+                background: #211216; border: 1px solid #4a2129; border-radius: 8px;
+                padding: 10px 12px; text-align: left; white-space: pre-wrap; word-break: break-word; }
+  #spinner { position: fixed; left: 50%; top: 50%; width: 34px; height: 34px; margin: -17px 0 0 -17px;
+             border: 2px solid #2a2a36; border-top-color: #6b6b8f; border-radius: 50%;
+             animation: spin .8s linear infinite; display: none; }
+  #spinner.show { display: block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #hud { position: fixed; left: 10px; top: 10px; font: 12px/1.45 Consolas, monospace; color: #9df;
+         background: rgba(0,0,0,.62); border: 1px solid #1d3550; border-radius: 6px;
+         padding: 7px 10px; white-space: pre; display: none; pointer-events: none; }
+  #hud.show { display: block; }
+  #hint { position: fixed; left: 50%; bottom: 6%; transform: translateX(-50%);
+          font: 13px/1 "Segoe UI", system-ui, sans-serif; color: #fff; background: rgba(0,0,0,.7);
+          border: 1px solid #33333f; border-radius: 999px; padding: 9px 16px;
+          display: none; cursor: pointer; }
+  #hint.show { display: block; }
+</style>
+</head>
+<body>
+<div id="stage"><video id="vid" playsinline preload="auto" disablepictureinpicture></video></div>
+<audio id="music" preload="auto"></audio>
+<div id="spinner"></div>
+<div id="hud"></div>
+<div id="hint">click anywhere to enable sound</div>
+
+<div id="panel">
+  <div class="card">
+    <h1 id="panelTitle">Idle</h1>
+    <p id="panelMsg">Queue a video from the dock (or POST to <code>/api/queue</code>).</p>
+    <div class="err" id="panelErr" style="display:none"></div>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  // ---------------------------------------------------------------- params ---
+  const q = new URLSearchParams(location.search);
+  const get = (k, d = null) => (q.has(k) ? q.get(k) : d);
+
+  const maxH    = parseHeight(get('max') ?? get('q') ?? '1080');
+  const wantMux = ['1', 'true', 'yes'].includes((get('mux') || '0').toLowerCase());
+  const loop    = ['1', 'true', 'yes'].includes((get('loop') || '0').toLowerCase());   // off unless asked
+  const muted   = ['1', 'true', 'yes'].includes((get('mute') || '0').toLowerCase());
+  const volume  = clamp(parseFloat(get('vol') ?? '1'), 0, 1);
+  const fit     = (get('fit') || 'contain').toLowerCase() === 'cover' ? 'cover' : 'contain';
+  const fadeMs  = Math.max(0, parseInt(get('fade') ?? '0', 10) || 0);
+  const debug   = ['1', 'true', 'yes'].includes((get('debug') || '0').toLowerCase());
+  const bgParam = (get('bg') || 'transparent').toLowerCase();
+  const pid     = (get('id') || 'p' + Math.random().toString(36).slice(2, 7));
+
+  // --------------------------------------------------------------- helpers ---
+  function clamp(n, a, b) { return Math.min(b, Math.max(a, Number.isFinite(n) ? n : a)); }
+
+  function parseHeight(v) {
+    const s = String(v).toLowerCase().replace(/p.*$/, '').trim();
+    if (['best', 'max', 'source', '0', ''].includes(s)) return 100000;
+    const n = parseInt(s, 10);
+    return Number.isFinite(n) && n > 0 ? n : 1080;
+  }
+
+  function parseTime(v) {
+    if (!v) return 0;
+    const parts = String(v).trim().split(':').map(x => parseFloat(x));
+    if (parts.some(n => !Number.isFinite(n))) return 0;
+    return parts.reduce((acc, n) => acc * 60 + n, 0);
+  }
+
+  function fmt(s) {
+    s = Math.max(0, Math.floor(s || 0));
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = s % 60;
+    return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0');
+  }
+
+  // ------------------------------------------------------------- DOM refs ---
+  const vidEl   = document.getElementById('vid');
+  const panel   = document.getElementById('panel');
+  const pTitle  = document.getElementById('panelTitle');
+  const pMsg    = document.getElementById('panelMsg');
+  const pErr    = document.getElementById('panelErr');
+  const spinner = document.getElementById('spinner');
+  const hud     = document.getElementById('hud');
+  const hint    = document.getElementById('hint');
+
+  // ---------------------------------------------------------------- state ---
+  let port = null;
+  let audioEl = null;
+  let meta = null;
+  let loadedId = null;          // video the media elements currently hold
+  let item = null;              // latest queue record for loadedId
+  let stateName = 'idle';       // idle | loading | ready | playing | paused | error
+  let lastError = '';
+  let playWhenReady = false;
+  let pendingStart = parseTime(get('start') ?? get('t') ?? '0');
+  let queueVersion = -1;
+  let latestSnap = null;                  // newest queue snapshot, for the load-in-progress case
+  let videoGain = volume;                 // live volume for normal videos
+  let musicMuted = false;
+  let autoplayOn = false;                 // mirrored from the queue snapshot
+  let started = false;
+  let lastProgress = performance.now();
+  let counterCleared = false;
+  let busyLoading = false;
+  let loadedKey = null;                    // uid of the item currently loaded
+  let autoplayNext = false;                // the dock's autoplay switch carried the queue forward
+  let sseOpen = false;                     // is the command/queue stream alive?
+  let sseOpenAt = 0;
+  let lastHeard = 0;                       // last event of any kind: an open-but-silent stream is dead
+  let lastCmd = null;                      // last command applied, echoed in the status
+  let useMux = (get('mode') || 'auto').toLowerCase() !== 'split';   // single-stream playback
+  let prepPercent = null;                                            // mux progress for the dock
+
+  if (bgParam === 'black') document.body.classList.add('bg-black');
+  vidEl.style.objectFit = fit;
+  if (fadeMs) vidEl.style.transition = `opacity ${fadeMs}ms linear`;   // ?fade= fade-in
+  if (debug) hud.classList.add('show');
+
+  // ------------------------------------------------------------ error trap ---
+  const showFatal = (msg, line) => {
+    lastError = msg;
+    if (!debug) return;                     // never dump text onto a live stream
+    panel.classList.add('show');
+    pTitle.textContent = 'Player script error';
+    pMsg.innerHTML = 'This is a bug in player.html — the error is below.';
+    pErr.style.display = 'block';
+    pErr.textContent = msg + (line ? `  (line ${line})` : '');
+  };
+  window.addEventListener('error', ev => showFatal(ev.message || 'unknown error', ev.lineno));
+  window.addEventListener('unhandledrejection', ev => {
+    const r = ev.reason;
+    if (r && (r.name === 'NotAllowedError' || r.name === 'AbortError')) return;
+    showFatal(String((r && r.stack) || (r && r.message) || r));
+  });
+
+  // ---------------------------------------------------- talk to the helper ---
+  const PORTS = Array.from({ length: 12 }, (_, i) => 8765 + i);
+
+  function fetchTimeout(url, ms, opts) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
+    return fetch(url, Object.assign({ cache: 'no-store', signal: ctrl.signal }, opts || {}))
+      .finally(() => clearTimeout(timer));
+  }
+
+  async function findHelper() {
+    if (port) {
+      try {
+        const r = await fetchTimeout(`http://127.0.0.1:${port}/health`, 1500);
+        if (r.ok) return port;
+      } catch (e) { /* rescan below */ }
+      port = null;
+    }
+    await Promise.all(PORTS.map(async p => {
+      if (port) return;
+      try {
+        const r = await fetchTimeout(`http://127.0.0.1:${p}/health`, 1200);
+        if (r.ok) port = p;            // r.ok is enough - /health is ours
+      } catch (e) { /* not the resolver */ }
+    }));
+    return port;
+  }
+
+  const api = path => `http://127.0.0.1:${port}${path}`;
+
+  async function askResolve(videoId) {
+    const base = api(`/resolve?v=${encodeURIComponent(videoId)}&max=${maxH}` + (wantMux ? '&mux=1' : ''));
+    const r = await fetchTimeout(base, 90000);
+    const j = await r.json();
+    if (!j.ok) throw new Error(j.error || 'resolver error');
+    return j;
+  }
+
+  // ------------------------------------------------------------- playback ---
+  function setState(name, err) {
+    stateName = name;
+    if (err !== undefined) lastError = err || '';
+    // a paused video keeps its frame on stream; only a video that has never played (or one
+    // that finished) leaves the source transparent
+    document.body.classList.toggle('live', name === 'playing' || name === 'paused');
+    if (debug) {
+      spinner.classList.toggle('show', name === 'loading');
+      if (name === 'idle' && !lastError) {
+        panel.classList.add('show');
+        pTitle.textContent = 'Idle';
+        pMsg.innerHTML = 'Nothing queued. Queue a video from the dock (or POST to <code>/api/queue</code>).';
+        pErr.style.display = 'none';
+      } else if (name === 'error' && lastError) {
+        panel.classList.add('show');
+        pTitle.textContent = 'Cannot play this video';
+        pMsg.innerHTML = '';
+        pErr.style.display = 'block';
+        pErr.textContent = lastError;
+      } else if (name !== 'idle' && name !== 'error') {
+        panel.classList.remove('show');
+      }
+    }
+    postStatus();
+  }
+
+  function teardown() {
+    try { vidEl.pause(); } catch (e) {}
+    vidEl.removeAttribute('src');
+    try { vidEl.load(); } catch (e) {}
+    if (audioEl) {
+      try { audioEl.pause(); audioEl.removeAttribute('src'); audioEl.load(); } catch (e) {}
+      audioEl = null;
+    }
+    document.body.classList.remove('live');
+    meta = null;
+    started = false;
+  }
+
+  async function loadItem(record) {
+    if (busyLoading) return;                // finishLoad() picks the newest snapshot up
+    busyLoading = true;
+    const targetId = record.id;
+    loadedId = targetId;
+    loadedKey = record.uid || record.id;
+    item = record;
+    teardown();
+    setState('loading');
+
+    try {
+      const info = await askResolve(targetId);
+      if (loadedId !== targetId) { finishLoad(); return; }   // queue moved on while resolving
+      meta = info;
+
+      // Preferred path: ffmpeg muxes both tracks into one file, so picture and sound
+      // share a single timeline and cannot drift apart (CEF keeps two <media> elements
+      // in sync only loosely). Falls back to two tracks if that is not possible.
+      let muxed = false;
+            if (useMux) muxed = await tryMux(targetId);
+            if (loadedId !== targetId) { finishLoad(); return; }   // unloaded or superseded while muxing
+            if (!muxed) setupSplit(targetId, info);
+
+            await waitForMetadata(20000, () => loadedId !== targetId);
+            if (loadedId !== targetId) { finishLoad(); return; }
+
+      applyItemMode(item);
+      vidEl.pause();
+      if (audioEl) audioEl.pause();
+      if (pendingStart) { seekTo(Math.min(pendingStart, (vidEl.duration || pendingStart))); pendingStart = 0; }
+      // the same video queued twice keeps the same src, so the element would carry the old
+      // position over - a fresh item always starts at zero unless ?start= said otherwise
+      else if (vidEl.currentTime > 0.25) seekTo(0);
+      setState('ready');
+
+      if (record.autoplay) doPlay();
+      else if (autoplayNext) { autoplayNext = false; doPlay(); }
+      else if (playWhenReady) { playWhenReady = false; doPlay(); }
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      loadedId = null;
+      teardown();
+      setState('error', msg);
+    }
+    finishLoad();
+  }
+
+  // Loading is a long step (resolve, then mux), and a queue change that arrives during it
+  // is dropped by the guard at the top of loadItem. Re-apply the newest snapshot here, so
+  // a request picked while the last one was still preparing is not lost.
+  function finishLoad() {
+    busyLoading = false;
+    const current = latestSnap && latestSnap.current;
+    const wantKey = current ? (current.uid || current.id) : null;
+    if (latestSnap && wantKey !== loadedKey) applyQueueSnapshot(latestSnap);
+  }
+
+  function setupSplit(targetId, info) {
+    const mediaBase = api(`/media?v=${encodeURIComponent(targetId)}&max=${maxH}` + (wantMux ? '&mux=1' : ''));
+    if (info.muxed) {
+      vidEl.src = mediaBase + '&k=mux';
+      vidEl.muted = muted;
+      vidEl.volume = volume;
+    } else {
+      vidEl.src = mediaBase + '&k=video';
+      vidEl.muted = true;                          // video-only track carries no audio
+      if (info.audio && !muted) {
+        audioEl = new Audio();
+        audioEl.preload = 'auto';
+        audioEl.src = mediaBase + '&k=audio';
+        audioEl.volume = volume;
+        audioEl.muted = true;                      // start muted, unmute once playing
+      }
+    }
+  }
+
+  async function tryMux(targetId) {
+    try {
+      await waitForMux(targetId, pct => {
+        prepPercent = pct;
+        if (stateName === 'loading') postStatus();
+      });
+      prepPercent = null;
+      if (loadedId !== targetId) return true;      // queue moved on; nothing to wire up
+      vidEl.src = api(`/mux?v=${encodeURIComponent(targetId)}&max=${maxH}`
+                      + (aoffset ? `&aoffset=${aoffset}` : ''));
+      vidEl.muted = muted;
+      vidEl.volume = volume;
+      return true;
+    } catch (e) {
+      prepPercent = null;
+      console.warn('[Request-Queue] single-stream mux unavailable, using two tracks:', e.message);
+      useMux = false;                              // don't retry for every item
+      return false;
+    }
+  }
+
+  async function waitForMux(targetId, onProgress) {
+    const url = api(`/mux/state?v=${encodeURIComponent(targetId)}&max=${maxH}`
+                    + (aoffset ? `&aoffset=${aoffset}` : ''));
+    const deadline = Date.now() + 15 * 60 * 1000;
+    while (Date.now() < deadline) {
+      let st = null;
+      try { st = await (await fetchTimeout(url, 6000)).json(); } catch (e) { /* retry */ }
+      if (st) {
+        if (st.state === 'ready') return st;
+        if (st.state === 'error') throw new Error(st.error || 'mux failed');
+        if (!st.ffmpeg) throw new Error('ffmpeg not available');
+        onProgress(st.percent || 0);
+      }
+      await new Promise(r => setTimeout(r, 700));
+    }
+    throw new Error('mux timed out');
+  }
+
+  function waitForMetadata(timeoutMs, cancelled) {
+      return new Promise(resolve => {
+        if (vidEl.readyState >= 1) return resolve();
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          vidEl.removeEventListener('loadedmetadata', finish);
+          vidEl.removeEventListener('error', finish);
+          clearInterval(poll);
+          clearTimeout(timer);
+          resolve();
+        };
+        // a load that was torn down (unloaded, or superseded) will never fire metadata:
+        // without this the caller sits here for the full timeout, blocking every request
+        const poll = setInterval(() => { if (cancelled && cancelled()) finish(); }, 100);
+        const timer = setTimeout(finish, timeoutMs);
+        vidEl.addEventListener('loadedmetadata', finish);
+        vidEl.addEventListener('error', finish);
+      });
+    }
+
+  function unload() {
+    autoplayNext = false;
+    loadedKey = null;
+    teardown();
+    loadedId = null;
+    item = null;
+    setState('idle');
+  }
+
+  // an entry marked as music plays audio only, at its own (lower) volume
+  function applyItemMode(rec) {
+    const music = !!(rec && rec.music);
+    document.body.classList.toggle('music', music);
+    const wanted = music ? Math.min(1, Math.max(0, Number(rec.volume) || 0.67)) : videoGain;
+    if (audioEl) audioEl.volume = wanted; else vidEl.volume = wanted;
+    if (debug) hud.dataset.mode = music ? 'music' : 'normal';
+  }
+
+  function doPlay() {
+    if (!loadedId) return;
+    if (stateName === 'loading') { playWhenReady = true; return; }
+    vidEl.play().catch(err => {
+      // a muxed file carries its own audio, so in a plain browser an unmuted autoplay
+      // can be refused; start muted and unmute on the next gesture (OBS never hits this)
+      if (err && err.name === 'NotAllowedError' && !vidEl.muted) {
+        vidEl.muted = true;
+        if (debug) hint.classList.add('show');
+        document.addEventListener('pointerdown', () => {
+          vidEl.muted = false;
+          if (debug) hint.classList.remove('show');
+        }, { once: true });
+        vidEl.play().catch(() => {});
+      }
+    });
+    ensureAudio(false);
+  }
+
+  function doPause() {
+    playWhenReady = false;
+    try { vidEl.pause(); } catch (e) {}
+    if (audioEl) audioEl.pause();
+    if (stateName !== 'loading' && stateName !== 'idle') setState('paused');
+  }
+
+  function seekTo(t) {
+    vidEl.currentTime = t;
+    if (audioEl) {
+      audioEl.currentTime = Math.max(0, t + aoffset);
+      audioEl.playbackRate = 1;
+    }
+  }
+
+  function ensureAudio(first) {
+    if (!audioEl) return;
+    if (vidEl.paused) return;          // never let audio run on its own - that is instant desync
+    if (!audioEl.paused && !audioEl.muted) { if (debug) hint.classList.remove('show'); return; }
+    if (!first && performance.now() - (ensureAudio._t || 0) < 1500) return;
+    ensureAudio._t = performance.now();
+    if (Math.abs(audioEl.currentTime - vidEl.currentTime) > 0.2) audioEl.currentTime = vidEl.currentTime;
+
+    audioEl.muted = false;
+    audioEl.play().then(() => {
+      if (!audioEl.paused && !audioEl.muted && debug) hint.classList.remove('show');
+    }).catch(() => {
+      audioEl.muted = true;
+      audioEl.play().then(() => {
+        audioEl.muted = false;
+        if (audioEl.paused) throw new Error('blocked');
+        if (debug) hint.classList.remove('show');
+      }).catch(() => { if (debug) hint.classList.add('show'); });
+    });
+  }
+
+  // ------------------------------------------------------- music channel ---
+  // Pinned entries play on their own audio element, so background music keeps going while
+  // videos come and go on the <video>. Audio tracks are separate streams, so this needs no
+  // muxing and starts immediately.
+  const musicEl = document.getElementById('music');
+  let musicUid = null;
+  let musicList = [];
+  let musicGain = 0.67;
+
+  const musicKey = item => item.uid || item.id;
+
+  function playMusicTrack(item, at) {
+    if (!item) { stopMusic(); return; }
+    musicUid = musicKey(item);
+    musicEl.volume = musicGain;
+    musicEl.src = api(`/media?v=${encodeURIComponent(item.id)}&max=${maxH}&k=audio`);
+    const start = () => {
+      if (at > 0.3) { try { musicEl.currentTime = at; } catch (e) {} }
+      musicEl.play().catch(() => {});
+    };
+    if (musicEl.readyState >= 1) start();
+    else musicEl.addEventListener('loadedmetadata', start, { once: true });
+  }
+
+  function stopMusic() {
+    musicUid = null;
+    try { musicEl.pause(); musicEl.removeAttribute('src'); musicEl.load(); } catch (e) {}
+  }
+
+  // switch the background channel to a specific pinned entry - the video keeps playing
+  function switchMusic(uid) {
+    const wanted = String(uid || '');
+    if (!wanted) return;
+    const target = musicList.find(i => musicKey(i) === wanted);
+    if (!target) return;
+    if (musicUid === wanted && !musicEl.paused) return;      // already on it
+    playMusicTrack(target, 0);
+  }
+
+  let musicMuteWanted = false;
+
+  function syncMusic(list, gain, muted) {
+    musicList = list || [];
+    const wanted = Number(gain);
+    musicGain = clamp(Number.isFinite(wanted) ? wanted : 0.67, 0, 1);
+    musicEl.volume = musicGain;
+    musicMuteWanted = !!muted;
+    musicMuted = musicMuteWanted;
+    musicEl.muted = musicMuted;
+
+    if (!musicList.length) { if (musicUid) stopMusic(); return; }
+    if (musicUid && musicList.some(i => musicKey(i) === musicUid)) return;   // same track, keep going
+    playMusicTrack(musicList[0], 0);
+  }
+
+  musicEl.addEventListener('ended', () => {
+    if (!musicList.length) { stopMusic(); return; }
+    const idx = musicList.findIndex(i => musicKey(i) === musicUid);
+    const next = idx >= 0 ? musicList[idx + 1] : musicList[0];
+    if (!next) { stopMusic(); return; }        // end of the pinned list: stop, never wrap
+    playMusicTrack(next, 0);
+  });
+
+  musicEl.addEventListener('error', () => {
+    // a track that will not resolve should not stall the channel
+    if (!musicList.length) return;
+    setTimeout(() => {
+      const idx = musicList.findIndex(i => musicKey(i) === musicUid);
+      const next = idx >= 0 ? musicList[idx + 1] : null;
+      if (next) playMusicTrack(next, 0); else stopMusic();
+    }, 1500);
+  });
+
+  async function requestDismiss() {
+    try {
+      await fetchTimeout(api('/api/queue/dismiss'), 5000, {
+        method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: '{}',
+      });
+    } catch (e) { /* offline */ }
+  }
+
+  // a plain browser refuses an unmuted autoplay for this new element; keep the track
+  // loaded and start it on the first gesture (OBS allows it outright, so it never stalls)
+  const resumeMusic = () => {
+    if (musicUid && musicEl.paused && musicEl.src) musicEl.play().catch(() => {});
+  };
+  document.addEventListener('pointerdown', resumeMusic);
+  document.addEventListener('keydown', resumeMusic);
+
+  const unlockAudio = () => ensureAudio(true);
+  document.addEventListener('pointerdown', unlockAudio);
+  document.addEventListener('keydown', unlockAudio);
+  document.addEventListener('touchstart', unlockAudio, { passive: true });
+
+  // --------------------------------------------------------- media events ---
+  vidEl.addEventListener('playing', () => {
+    started = true;
+    document.body.classList.add('live');
+    if (audioEl && !audioEl.paused && Math.abs(audioEl.currentTime - vidEl.currentTime) > 0.25) {
+      audioEl.currentTime = vidEl.currentTime;
+    }
+    ensureAudio(false);
+    setState('playing');
+  });
+  vidEl.addEventListener('pause', () => {
+    if (audioEl) audioEl.pause();
+    if (stateName !== 'loading' && stateName !== 'idle') setState('paused');
+  });
+  vidEl.addEventListener('waiting', () => { if (audioEl) audioEl.pause(); });
+  vidEl.addEventListener('seeking', () => {
+    if (!audioEl) return;
+    audioEl.currentTime = Math.max(0, vidEl.currentTime + aoffset);
+    audioEl.playbackRate = 1;
+  });
+  vidEl.addEventListener('error', () => {
+    if (!vidEl.getAttribute('src')) return;
+    resumeReload('error');
+  });
+  vidEl.addEventListener('timeupdate', () => {
+    lastProgress = performance.now();
+    if (!counterCleared && vidEl.currentTime > 20) {
+      counterCleared = true;
+      try { sessionStorage.removeItem('ytrq.reloads'); } catch (e) {}
+    }
+  });
+  vidEl.addEventListener('ended', () => {
+    if (loop) { seekTo(0); doPlay(); return; }
+    // no looping: with autoplay on the queue moves on, otherwise the source goes quiet
+    if (autoplayOn) { requestDismiss(); return; }
+    doPause();
+    setState('ended');        // played out, so nothing stays on stream
+  });
+
+  setInterval(() => {
+    if (!started || vidEl.paused) return;
+    if (vidEl.readyState >= 2) { lastProgress = performance.now(); return; }
+    if (performance.now() - lastProgress < 12000) return;
+    resumeReload('stalled');
+  }, 3000);
+
+  function resumeReload(why) {
+    let tries = 0;
+    try { tries = Number(sessionStorage.getItem('ytrq.reloads') || 0); } catch (e) {}
+    if (tries >= 4) { setState('error', 'the stream died and re-resolving did not help'); return; }
+    try { sessionStorage.setItem('ytrq.reloads', String(tries + 1)); } catch (e) {}
+    const at = Math.max(0, Math.floor(vidEl.currentTime) - 2);
+    const wasPlaying = !vidEl.paused;
+    const u = new URL(location.href);
+    u.searchParams.set('start', String(at));
+    if (wasPlaying) u.searchParams.set('play', '1');   // come back playing, not paused
+    console.warn('[Request-Queue] reloading:', why, 'at', at);
+    location.replace(u.toString());
+  }
+
+  // A fixed output delay - e.g. OBS mixing browser audio through its own buffer - is
+  // compensated with ?aoffset=<seconds|ms> (positive = run the audio ahead of the picture).
+  const aoffset = (() => {
+    const raw = String(get('aoffset') ?? get('audio-offset') ?? '0');
+    const n = parseFloat(raw.replace(/ms$/i, ''));
+    if (!Number.isFinite(n)) return 0;
+    return /ms$/i.test(raw) ? n / 1000 : n;
+  })();
+
+  function syncTick() {
+    if (!audioEl) return;
+    if (audioEl.paused) { if (!vidEl.paused) ensureAudio(false); return; }
+    if (vidEl.paused) return;
+
+    const want = vidEl.currentTime + aoffset;
+    const drift = audioEl.currentTime - want;          // > 0: audio ahead of the picture
+
+    if (Math.abs(drift) > 1.5) {                       // broken (seek, stall): jump once
+      audioEl.currentTime = want;
+      audioEl.playbackRate = 1;
+      return;
+    }
+    if (Math.abs(drift) < 0.03) {
+      if (audioEl.playbackRate !== 1) audioEl.playbackRate = 1;
+      return;
+    }
+    // proportional: 3% at 30ms of error, capped at 12%, sign pulls it back to zero
+    const rate = 1 - Math.max(-0.12, Math.min(0.12, drift * 0.4));
+    if (Math.abs(audioEl.playbackRate - rate) > 0.005) audioEl.playbackRate = rate;
+  }
+  setInterval(syncTick, 250);
+
+  // ------------------------------------------------------------- the queue ---
+  function applyQueueSnapshot(snap) {
+    if (!snap || snap.ok === false) return;
+    latestSnap = snap;
+    queueVersion = snap.version;
+    autoplayOn = !!snap.autoplay;
+    const c = snap.current;
+    const wasPlaying = (!vidEl.paused || vidEl.ended) && !!loadedId;
+
+    // a video that was just pinned keeps playing, from where it got to, on the music channel
+    const musicItems = (snap.items || []).filter(i => i.music);
+    let handoffUid = null, handoffAt = 0;
+    if (wasPlaying && loadedKey && (!c || (c.uid || c.id) !== loadedKey)
+        && musicItems.some(i => (i.uid || i.id) === loadedKey)) {
+      handoffUid = loadedKey;
+      handoffAt = vidEl.currentTime;
+    }
+    syncMusic(musicItems, snap.musicVolume, snap.musicMuted);
+    if (handoffUid) {                              // carry on in the music channel, same spot
+      const target = musicItems.find(i => (i.uid || i.id) === handoffUid);
+      if (target) playMusicTrack(target, handoffAt);
+    }
+
+    if (!c) {
+      if (loadedId || stateName !== 'idle') unload();
+      return;
+    }
+    const key = c.uid || c.id;
+    if (c.state === 'error') {
+      if (loadedKey === key) return;              // already reported
+      teardown();
+      loadedId = c.id;
+      loadedKey = key;
+      item = c;
+      setState('error', c.error || 'this video cannot be resolved');
+      return;
+    }
+    if (key !== loadedKey) {
+      // autoplay only ever continues a queue that was already running: if nothing was
+      // playing when the item changed, the next one still waits for a click
+      autoplayNext = wasPlaying && !!snap.autoplay;
+      loadItem(c);
+      return;
+    }
+
+    item = c;
+    applyItemMode(c);                       // pinned to music mode while it is loaded
+    if (c.autoplay && stateName === 'ready') doPlay();
+  }
+
+  async function queueOnce() {                    // initial snapshot; updates arrive over SSE
+    if (!port) return;
+    try {
+      const r = await fetchTimeout(api('/api/queue'), 4000);
+      applyQueueSnapshot(await r.json());
+    } catch (e) { /* resolver restarting */ }
+  }
+
+  // ------------------------------------------------------- remote control ---
+  let lastSeq = -1;
+  let polling = false;
+  let controlStarted = false;
+  let evtSource = null;
+
+  async function postStatus() {
+    if (!port) return;
+    const body = JSON.stringify({
+      pid,
+      videoId: loadedId,
+      title: (item && item.title) || (meta && meta.title) || '',
+      playing: !vidEl.paused && !vidEl.ended && stateName === 'playing',
+      pos: vidEl.currentTime || 0,
+      apos: audioEl ? audioEl.currentTime : null,
+      adrift: audioEl ? Math.round((audioEl.currentTime - vidEl.currentTime) * 1000) / 1000 : null,
+      aoffset: aoffset || 0,
+      dur: Number.isFinite(vidEl.duration) ? vidEl.duration : 0,
+      w: vidEl.videoWidth || 0, h: vidEl.videoHeight || 0,
+      fps: (meta && meta.video && meta.video.fps) || 0,
+      loop, fit,
+      muted: audioEl ? audioEl.muted : vidEl.muted,
+      audioBlocked: !!audioEl && audioEl.paused,
+      state: stateName,
+      visible: document.body.classList.contains('live'),   // is anything on stream right now
+      cmd: lastCmd,
+      music: musicUid,
+      musicPaused: musicUid ? musicEl.paused : null,
+      vol: audioEl ? audioEl.volume : vidEl.volume,
+      mode: useMux ? 'mux' : 'split',
+      prep: prepPercent,
+      error: lastError || null,
+      queueVersion,
+    });
+    try {
+      await fetch(api('/api/status'), {
+        method: 'POST', cache: 'no-store',
+        headers: { 'Content-Type': 'text/plain' },   // safelisted: no CORS preflight
+        body,
+      });
+    } catch (e) { /* resolver restarting */ }
+  }
+
+  async function pollCommands() {                 // only used if EventSource is unavailable
+    if (!port || polling) return;
+    polling = true;
+    try {
+      const r = await fetchTimeout(api(`/api/cmd?since=${lastSeq}&pid=${encodeURIComponent(pid)}`), 5000);
+      const j = await r.json();
+      if (typeof j.seq === 'number') lastSeq = j.seq;
+      for (const c of j.cmds || []) applyCommand(c);
+    } catch (e) { /* offline */ }
+    polling = false;
+  }
+
+  // one long-lived connection instead of polling: the resolver pushes commands here
+  function startEvents() {
+    if (!port) return;
+    if (typeof EventSource === 'undefined') { setInterval(pollCommands, 400); return; }
+    if (evtSource) { try { evtSource.close(); } catch (e) {} }
+    sseOpen = false;
+    sseOpenAt = performance.now();
+    lastHeard = Date.now();
+    evtSource = new EventSource(api(`/api/events?role=player&pid=${encodeURIComponent(pid)}`));
+    evtSource.onopen = () => { sseOpen = true; sseOpenAt = performance.now(); };
+    evtSource.onerror = () => { sseOpen = false; };
+
+    evtSource.addEventListener('hello', ev => {
+      let j = {};
+      try { j = JSON.parse(ev.data); } catch (e) {}
+      if (typeof j.seq !== 'number') return;
+      if (lastSeq < 0) { lastSeq = j.seq; return; }          // first connect: ignore old clicks
+      if (j.seq < lastSeq) { lastSeq = j.seq; return; }      // resolver restarted
+      if (j.seq > lastSeq) catchUp(lastSeq);                 // reconnected: fetch what we missed
+    });
+    evtSource.addEventListener('cmd', ev => {
+      let c;
+      try { c = JSON.parse(ev.data); } catch (e) { return; }
+      if (typeof c.seq === 'number' && c.seq > lastSeq) lastSeq = c.seq;
+      applyCommand(c);
+    });
+    evtSource.addEventListener('build', ev => {
+      let j = {};
+      try { j = JSON.parse(ev.data); } catch (e) { return; }
+      const mine = String(window.YTRQ_BUILD || '');
+      if (!mine || mine.charAt(0) === '{' || String(j.build) === mine) return;
+      reloadForBuild(String(j.build));
+    });
+    evtSource.addEventListener('ping', () => { lastHeard = Date.now(); });
+    evtSource.addEventListener('state', ev => {
+      lastHeard = Date.now();
+      let j = {};
+      try { j = JSON.parse(ev.data); } catch (e) { return; }
+      const mine = String(window.YTRQ_BUILD || '');
+      if (j.build && mine && mine.charAt(0) !== '{' && String(j.build) !== mine) {
+        reloadForBuild(String(j.build));
+      }
+    });
+    evtSource.addEventListener('queue', ev => {
+      let snap;
+      try { snap = JSON.parse(ev.data); } catch (e) { return; }
+      applyQueueSnapshot(snap);
+    });
+  }
+
+  async function catchUp(since) {
+    try {
+      const r = await fetchTimeout(api(`/api/cmd?since=${since}&pid=${encodeURIComponent(pid)}`), 5000);
+      const j = await r.json();
+      if (typeof j.seq === 'number') lastSeq = j.seq;
+      for (const c of j.cmds || []) applyCommand(c);
+    } catch (e) { /* offline */ }
+  }
+
+  function applyCommand(c) {
+    lastCmd = { action: String(c.action || ''), seq: c.seq || 0, at: Date.now() };
+    const num = Number(c.value);
+    const ok = Number.isFinite(num);
+    switch (c.action) {
+      case 'play': doPlay(); break;
+      case 'pause': doPause(); break;
+      case 'toggle': (vidEl.paused ? doPlay() : doPause()); break;
+      case 'seek': seekTo(clamp(ok ? num : 0, 0, vidEl.duration || 1e9)); break;
+      case 'seekrel': seekTo(clamp((vidEl.currentTime || 0) + (ok ? num : 0), 0, vidEl.duration || 1e9)); break;
+      case 'restart': seekTo(0); doPlay(); break;
+      case 'music': switchMusic(c.value); break;            // background channel only
+      case 'musicplay': if (musicUid) musicEl.play().catch(() => {}); break;
+      case 'musicpause': try { musicEl.pause(); } catch (e) {} break;
+      case 'musictoggle':
+        if (!musicUid) break;
+        if (musicEl.paused) musicEl.play().catch(() => {}); else musicEl.pause();
+        break;
+      case 'vol': {
+        const v = clamp(ok ? num : 1, 0, 1);
+        videoGain = v;                       // survives the next item load
+        if (audioEl) { audioEl.volume = v; audioEl.muted = false; }
+        else { vidEl.volume = v; vidEl.muted = false; }
+        break;
+      }
+      case 'mute': {
+        const m = !!c.value;
+        if (audioEl) audioEl.muted = m; else vidEl.muted = m;
+        break;
+      }
+      default: break;
+    }
+    postStatus();
+  }
+
+  function tickHud() {
+    if (!debug) return;
+    const b = vidEl.buffered;
+    const ahead = b.length ? (b.end(b.length - 1) - vidEl.currentTime) : 0;
+    const v = meta && (meta.video || meta.muxed);
+    const a = meta && meta.audio;
+    hud.textContent =
+      `state ${stateName}  qv ${queueVersion}  ${loadedId || '—'}\n` +
+      `${v ? v.width + 'x' + v.height + (v.fps ? '@' + v.fps : '') : '—'}` +
+      `  ${v ? String(v.vcodec).split('.')[0] : ''}/${a ? String(a.acodec).split('.')[0] : (meta && meta.muxed ? 'muxed' : 'no audio')}\n` +
+      `t ${fmt(vidEl.currentTime)} / ${fmt(vidEl.duration)}   buf ${ahead.toFixed(1)}s   ` +
+      `drift ${audioEl ? ((audioEl.currentTime - vidEl.currentTime) * 1000).toFixed(0) + 'ms' : 'n/a'}\n` +
+      `helper :${port}   ${vidEl.paused ? 'paused' : 'playing'}   ${vidEl.readyState}/4` +
+      (item && item.title ? `\n${item.title.slice(0, 72)}` : '') +
+      (lastError ? `\n! ${lastError}` : '');
+  }
+
+  // ------------------------------------------------------------------ boot ---
+  // If the files on disk change, the resolver reports a new build; reload ourselves so a
+  // source that has been up for hours never keeps running yesterday's code.
+  // Reload into a newer build without losing the place: keep the position and, if the
+  // video was playing, keep playing. Used by the timer fallback and by the pushed event.
+  function reloadForBuild(build) {
+    const u = new URL(location.href);
+    u.searchParams.set('b', build);
+    if (vidEl.currentTime > 5) u.searchParams.set('start', String(Math.floor(vidEl.currentTime)));
+    if (!vidEl.paused) u.searchParams.set('play', '1');
+    console.warn('[Request-Queue] new build', build, '- reloading');
+    location.replace(u.toString());
+  }
+
+  async function checkBuild() {
+    const p = port || await findHelper();
+    if (!p) return;
+    try {
+      const r = await fetchTimeout(`http://127.0.0.1:${p}/health`, 4000);
+      const j = await r.json();
+      const mine = String(window.YTRQ_BUILD || '');
+      if (!/^\d+$/.test(mine) || !j.build || mine === String(j.build)) return;
+      reloadForBuild(j.build);
+    } catch (e) { /* resolver down - the re-attach loop handles that */ }
+  }
+
+  (async () => {
+    setState('idle');
+    if (get('play') === '1') playWhenReady = true;   // a reload resumes where it stopped
+    await findHelper();
+    if (port && (get('mode') || 'auto').toLowerCase() === 'auto') {
+      try {
+        const j = await (await fetchTimeout(api('/health'), 4000)).json();
+        useMux = !!j.ffmpeg;
+      } catch (e) { useMux = false; }
+    }
+    if (!controlStarted) {
+      controlStarted = true;
+      postStatus();
+      setInterval(postStatus, 4000);      // slow heartbeat: keeps us listed in the dock
+      startEvents();
+    }
+    setInterval(tickHud, 1000);
+    queueOnce();
+    setInterval(checkBuild, 10000);
+    checkBuild();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) checkBuild(); });
+    window.addEventListener('focus', checkBuild);
+    // if the resolver comes back after being down, re-attach
+    setInterval(async () => {
+      if (!port && await findHelper()) { postStatus(); startEvents(); queueOnce(); }
+    }, 5000);
+
+    // a restarted resolver leaves the EventSource closed for good: plain status posts keep
+    // working, so the source looks connected while ignoring every command and queue change
+    setInterval(() => {
+      if (!port) return;
+      const closed = evtSource && evtSource.readyState === 2;
+      const dead = !sseOpen && performance.now() - sseOpenAt > 12000;
+      const silent = sseOpen && Date.now() - lastHeard > 25000;   // open, but nothing arriving
+      if (closed || dead || silent) { startEvents(); queueOnce(); }
+    }, 4000);
+  })();
+
+  // debugging hooks (browser console / OBS interact)
+  window.ytrq = {
+    get video() { return vidEl; },
+    get music() { return musicEl; },
+    get audio() { return audioEl; },
+    get meta() { return meta; },
+    get port() { return port; },
+    get state() { return stateName; },
+    get item() { return item; },
+  };
+})();
+</script>
+</body>
+</html>

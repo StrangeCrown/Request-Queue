@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Request-Queue · A/V sync test</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { font: 13px/1.45 "Segoe UI", system-ui, sans-serif; color: #7d8794; }
+  #flash {
+    position: fixed; inset: 0; background: #fff; opacity: 0;
+    will-change: opacity; pointer-events: none;
+  }
+  #hud {
+    position: fixed; left: 14px; top: 12px; max-width: 460px;
+    background: rgba(0,0,0,.55); border: 1px solid #222a33; border-radius: 8px;
+    padding: 10px 12px; backdrop-filter: blur(4px);
+  }
+  #hud b { color: #cfd6de; font-weight: 600; }
+  #hud .row { display: flex; gap: 8px; margin-top: 6px; }
+  #hud kbd {
+    background: #141a21; border: 1px solid #26303a; border-bottom-width: 2px;
+    border-radius: 4px; padding: 1px 5px; color: #aab4c0; font: 11px ui-monospace, monospace;
+  }
+  #hint { color: #e0b341; margin-top: 8px; display: none; }
+  #hint.show { display: block; }
+  #count { color: #4e5a67; }
+  #hud.hidden { display: none; }
+</style>
+</head>
+<body>
+<div id="flash"></div>
+<div id="hud">
+  <div><b>Flash + beep fire at the same instant</b> — every 2 s, 60 ms each.</div>
+  <div class="row">
+    <span>Watch this in OBS (program or preview). If the beep arrives <b>after</b> the flash,
+    OBS is adding that much audio latency.</span>
+  </div>
+  <div class="row">
+    <span>Fix it once, in OBS: <b>Advanced Audio Properties</b> → the browser source →
+    <b>Sync Offset</b> → negative value (e.g. <kbd>-200 ms</kbd>) until they land together.</span>
+  </div>
+  <div class="row">
+    <span>Or per source URL: <kbd>…player.html?aoffset=0.2</kbd> (seconds, or <kbd>200ms</kbd>).</span>
+  </div>
+  <div class="row"><span id="count">beeps: 0</span></div>
+  <div id="hint">Sound is blocked by the browser — click anywhere once.</div>
+</div>
+
+<script>
+(() => {
+  const PERIOD = 2000;          // ms between cues
+  const LENGTH = 60;            // ms flash + beep
+  const FILL = 2;               // frames the flash is painted for
+
+  const flash = document.getElementById('flash');
+  const hud = document.getElementById('hud');
+  const hint = document.getElementById('hint');
+  const count = document.getElementById('count');
+
+  if (/[?&]clean=1/.test(location.search)) hud.classList.add('hidden');
+
+  let ctx = null;
+  let beeps = 0;
+
+  function audio() {
+    if (!ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      ctx = new AC({ latencyHint: 'interactive' });
+    }
+    if (ctx.state === 'suspended') {
+      ctx.resume().then(() => hint.classList.remove('show'), () => hint.classList.add('show'));
+    }
+    return ctx;
+  }
+
+  function cue() {
+    const c = audio();
+    if (c) {
+      const t = c.currentTime + 0.005;
+      const osc = c.createOscillator();
+      const gain = c.createGain();
+      osc.type = 'square';                       // sharp edges = easy to hear
+      osc.frequency.value = 1000;
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(0.25, t + 0.002);
+      gain.gain.setValueAtTime(0.25, t + LENGTH / 1000 - 0.002);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + LENGTH / 1000);
+      osc.connect(gain).connect(c.destination);
+      osc.start(t);
+      osc.stop(t + LENGTH / 1000 + 0.02);
+    }
+
+    // paint the flash for a couple of frames, then clear
+    flash.style.transition = 'none';
+    flash.style.opacity = '1';
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      flash.style.transition = `opacity ${LENGTH}ms linear`;
+      flash.style.opacity = '0';
+    }));
+
+    count.textContent = `beeps: ${++beeps}`;
+  }
+
+  document.addEventListener('pointerdown', () => audio(), { once: false });
+  audio();
+  setTimeout(cue, 400);
+  setInterval(cue, PERIOD);
+
+  // keep the page awake / never let it be throttled into a different cadence
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) audio(); });
+})();
+</script>
+</body>
+</html>
