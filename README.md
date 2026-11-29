@@ -5,9 +5,10 @@ the page renders one entry at a time; the source is transparent when the queue i
 
 ## Installation
 
-1. Double-click `start-resolver.bat` and leave the window open. The first run creates a
-   private `.venv` and installs the downloader; later runs refresh it. The banner says
-   whether `ffmpeg` was found.
+1. Double-click `start-with-update.bat` and leave the window open — it installs the newest
+   published release first, then starts. `start-resolver.bat` starts whatever is already
+   there. The first run creates a private `.venv` and installs the downloader; later runs
+   refresh it, and the banner says whether `ffmpeg` was found.
 2. OBS -> **Sources -> + -> Browser**
    - URL `http://127.0.0.1:8765/player.html`
    - 1920 x 1080, **Shutdown source when not visible** off,

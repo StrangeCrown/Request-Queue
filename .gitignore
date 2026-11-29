@@ -78,3 +78,10 @@ ARCHITECTURE.md
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# ---------------------------------------------------------------------------
+# updater state (written by update.py on a deployed copy)
+# ---------------------------------------------------------------------------
+update.state
+update.state.tmp
+update.token
