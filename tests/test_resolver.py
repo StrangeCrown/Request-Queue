@@ -338,3 +338,48 @@ class RouteContract(_Server):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Downloader(unittest.TestCase):
+    """Where yt-dlp is looked for - the thing that made a fresh copy look broken."""
+
+    def test_a_venv_console_script_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = os.path.join(tmp, ".venv", "Scripts" if os.name == "nt" else "bin")
+            os.makedirs(scripts)
+            exe = os.path.join(scripts, "yt-dlp.exe" if os.name == "nt" else "yt-dlp")
+            open(exe, "wb").close()
+            saved = resolver.HERE
+            resolver.HERE = tmp
+            try:
+                self.assertEqual(resolver.find_ytdlp(), [exe])
+            finally:
+                resolver.HERE = saved
+
+    def test_an_exe_beside_the_resolver_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = os.path.join(tmp, "yt-dlp.exe" if os.name == "nt" else "yt-dlp")
+            open(exe, "wb").close()
+            saved = resolver.HERE
+            resolver.HERE = tmp
+            try:
+                self.assertEqual(resolver.find_ytdlp(), [exe])
+            finally:
+                resolver.HERE = saved
+
+    def test_the_label_says_how_it_runs(self):
+        self.assertEqual(resolver.ytdlp_label_for([]), "NOT FOUND")
+        self.assertEqual(resolver.ytdlp_label_for([r"C:\x\yt-dlp.exe"]), "yt-dlp.exe")
+        self.assertEqual(resolver.ytdlp_label_for([sys.executable, "-m", "yt_dlp"]),
+                         "python -m yt_dlp")
+
+    def test_a_missing_downloader_says_what_to_do(self):
+        saved = resolver.YTDLP
+        resolver.YTDLP = []
+        try:
+            with self.assertRaises(resolver.ResolveError) as caught:
+                resolver._run_ytdlp("dQw4w9WgXcQ")
+        finally:
+            resolver.YTDLP = saved
+        self.assertIn("doctor.bat", str(caught.exception))
+        self.assertIn("yt-dlp.exe", str(caught.exception))

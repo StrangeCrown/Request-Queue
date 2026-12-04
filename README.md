@@ -17,6 +17,7 @@ the page renders one entry at a time; the source is transparent when the queue i
    URL `http://127.0.0.1:8765/dock`
 
 Needs Windows, Python 3.10+ (or `uv`) and OBS. Nothing is installed system-wide.
+If entries will not load or play, run `doctor.bat` and read the last block.
 
 ## Example invocations
 

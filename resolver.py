@@ -506,23 +506,41 @@ def _query_hint(rel: str) -> str:
 # --------------------------------------------------------------------------- #
 # yt-dlp location
 # --------------------------------------------------------------------------- #
-def find_ytdlp() -> str:
+def find_ytdlp() -> list[str]:
+    """The command that runs yt-dlp, as a prefix - [] when there is none."""
     exe = "yt-dlp.exe" if os.name == "nt" else "yt-dlp"
     for cand in (
         os.path.join(HERE, ".venv", "Scripts" if os.name == "nt" else "bin", exe),
         os.path.join(HERE, ".venv", "bin", "yt-dlp"),
+        os.path.join(HERE, exe),
         HERE,
     ):
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
+        if os.path.isfile(cand):
+            return [cand]
     found = shutil.which("yt-dlp")
     if found:
-        return found
-    # last resort: run it as a module with this interpreter (yt_dlp must be importable)
-    return ""
+        return [found]
+    # the package can be installed without its console script; then run it as a module
+    try:
+        import yt_dlp  # noqa: F401
+        return [sys.executable, "-m", "yt_dlp"]
+    except Exception:                                   # noqa: BLE001
+        return []
 
 
 YTDLP = find_ytdlp()
+
+
+def ytdlp_label_for(cmd: list[str]) -> str:
+    if not cmd:
+        return "NOT FOUND"
+    if len(cmd) == 1:
+        return os.path.basename(cmd[0])
+    return "python -m yt_dlp"
+
+
+def ytdlp_label() -> str:
+    return ytdlp_label_for(YTDLP)
 
 
 # --------------------------------------------------------------------------- #
@@ -849,10 +867,11 @@ class ResolveError(Exception):
 def _run_ytdlp(video_id: str) -> dict:
     if not YTDLP:
         raise ResolveError(
-            "yt-dlp is not installed. Run start-resolver.bat once (it creates the .venv)."
+            "yt-dlp is not available, so nothing can be looked up or played. Run doctor.bat "
+            "in the resolver folder for the details, or put yt-dlp.exe next to resolver.py."
         )
     cmd = [
-        YTDLP,
+        *YTDLP,
         "--no-warnings",
         "--no-playlist",
         "--no-call-home",
@@ -1078,7 +1097,7 @@ class Handler(BaseHTTPRequestHandler):
             if route == "/health":
                 return self._json({"ok": True, "port": self.server.server_address[1], "build": build_id(),
                                    "ffmpeg": bool(FFMPEG), "root": HERE,
-                                   "ytdlp": os.path.basename(YTDLP) or None})
+                                   "ytdlp": ytdlp_label() if YTDLP else None})
             if route == "/resolve":
                 return self._resolve(qs)
             if route == "/mux":
@@ -1595,9 +1614,16 @@ def main(argv):
     print("=" * 62)
     print(" Request-Queue resolver")
     print("=" * 62)
-    print(f" yt-dlp : {YTDLP or 'NOT FOUND'}")
+    print(f" yt-dlp : {ytdlp_label()}")
     print(f" ffmpeg : {FFMPEG or 'NOT FOUND (single-stream mux disabled, A/V runs as two tracks)'}")
     print(f" page   : {PAGE} ({'found' if os.path.isfile(PAGE) else 'MISSING'})")
+    if not YTDLP:
+        print()
+        print(" [!] yt-dlp is missing, so no entry can be looked up or played.")
+        print("     Fix it one of two ways:")
+        print("       - run start-resolver.bat again with a working internet connection, or")
+        print("       - put yt-dlp.exe (from its github releases) next to resolver.py.")
+        print("     doctor.bat in this folder prints what is missing.")
     try:
         os.makedirs(MUX_DIR, exist_ok=True)
         cleanup_mux()

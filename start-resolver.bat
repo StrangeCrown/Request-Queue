@@ -6,7 +6,7 @@ title Request-Queue resolver
 set "PY=%~dp0.venv\Scripts\python.exe"
 
 if not exist "%PY%" (
-  echo [1/2] First run: creating a private Python environment...
+  echo [1/3] First run: creating a private Python environment...
   where uv >nul 2>nul
   if not errorlevel 1 (
     uv venv --seed .venv
@@ -22,29 +22,37 @@ if not exist "%PY%" (
     exit /b 1
   )
 ) else (
-  rem Keep yt-dlp current: when YouTube changes something, a stale yt-dlp is what breaks
-  rem first. Gated on a 3s reachability probe and bounded retries, so a dead or captive
-  rem network costs a few seconds at worst instead of holding the window closed - and it
-  rem is never fatal: the resolver starts on whatever yt-dlp is already installed.
+  rem Keep yt-dlp current: when the site changes something, a stale yt-dlp breaks first.
+  rem The probe keeps a dead or captive network from holding the window closed, and the
+  rem update is never fatal: the resolver starts on whatever yt-dlp is already installed.
+  echo [1/3] Checking for a yt-dlp update...
   "%PY%" -c "import socket; socket.create_connection(('pypi.org',443),3).close()" >nul 2>nul
-  if not errorlevel 1 (
+  if errorlevel 1 (
+    echo       no network: keeping the installed yt-dlp
+  ) else (
     where uv >nul 2>nul
     if not errorlevel 1 (
       set "UV_HTTP_TIMEOUT=8"
-      uv pip install --python "%PY%" --upgrade yt-dlp >nul 2>&1
+      uv pip install --python "%PY%" --upgrade yt-dlp
     ) else (
-      "%PY%" -m pip install --upgrade --disable-pip-version-check --timeout 5 --retries 1 yt-dlp >nul 2>&1
+      "%PY%" -m pip install --upgrade --disable-pip-version-check --timeout 5 --retries 1 yt-dlp
     )
-  ) else (
-    echo [i] no network: skipping the yt-dlp update
-  )
-  "%PY%" -c "import yt_dlp" >nul 2>nul
-  if errorlevel 1 (
-    echo [!] yt-dlp is not usable in .venv - delete the folder and run this file again.
   )
 )
 
-echo [2/2] Starting resolver...
+echo [2/3] Checking yt-dlp...
+  "%PY%" -c "import yt_dlp; print('      yt-dlp', yt_dlp.version.__version__)" 2>nul
+if errorlevel 1 (
+  echo.
+  echo [!] yt-dlp is not installed, so entries cannot be looked up or played.
+  echo     - if this machine has no internet: download yt-dlp.exe from its github
+  echo       releases and put it next to resolver.py, or
+  echo     - connect it to the internet and run this file again.
+  echo     doctor.bat in this folder prints the details.
+  echo.
+)
+
+echo [3/3] Starting resolver...
 echo.
 "%PY%" "%~dp0resolver.py" --port 8765
 echo.
