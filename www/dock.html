@@ -946,13 +946,30 @@
       try { j = JSON.parse(ev.data); } catch (e) { return; }
       reloadDock(j.build);
     });
+    evtSource.addEventListener('refresh', ev => {
+      // /api/refresh: reload even when the build looks the same - the launcher asks for this
+      // after it installs a release, and so can anything else that can send a GET
+      let j = {};
+      try { j = JSON.parse(ev.data); } catch (e) {}
+      reloading = false;
+      const u = new URL(location.href);
+      if (j.build) u.searchParams.set('b', j.build);
+      console.warn('[Request-Queue] refresh requested - reloading dock');
+      location.replace(u.toString());
+    });
     evtSource.addEventListener('notice', ev => {
       let n;
       try { n = JSON.parse(ev.data); } catch (e) { return; }
       flash(n.text || 'notice', n.level === 'error');
       if (n.level === 'error') bannerError(n.text || 'API call rejected');
     });
-    evtSource.onerror = () => { sseOpen = false; };
+    evtSource.onerror = () => {
+      sseOpen = false;
+      // a resolver that restarts (an update, a new build) leaves this socket closed for good.
+      // EventSource retries on its own, but a throttled dock may not notice for a while, so
+      // look for a different build a few times instead of waiting for the 25s watchdog.
+      [1500, 5000, 11000].forEach(ms => setTimeout(() => { if (!sseOpen) checkBuild(); }, ms));
+    };
   }
 
   // ------------------------------------------------------------------ loop ---

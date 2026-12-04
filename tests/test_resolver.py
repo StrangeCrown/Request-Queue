@@ -201,6 +201,8 @@ class _Server(unittest.TestCase):
         resolver.SYNC_PAGE = os.path.join(self.www, "sync-test.html")
         resolver.MUX_DIR = self.muxdir
         resolver.MUX_STATE.clear()
+        with resolver.SUB_LOCK:              # subscribers are module state: start each test clean
+            resolver.SUBS.clear()
 
         class QuietHandler(resolver.Handler):
             def log_message(self, fmt, *args):
@@ -226,6 +228,8 @@ class _Server(unittest.TestCase):
             del resolver.print
         else:
             resolver.print = saved_print
+        with resolver.SUB_LOCK:
+            resolver.SUBS.clear()
         self.tmp.cleanup()
 
     def get_full(self, path, range_header=None):
@@ -383,3 +387,59 @@ class Downloader(unittest.TestCase):
             resolver.YTDLP = saved
         self.assertIn("doctor.bat", str(caught.exception))
         self.assertIn("yt-dlp.exe", str(caught.exception))
+
+
+class RefreshHook(_Server):
+    """/api/refresh: one GET makes every open page reload itself."""
+
+    def _listen(self, role):
+        stream = urllib.request.urlopen(
+            f"http://127.0.0.1:{self.port}/api/events?role={role}", timeout=10)
+        seen = []
+
+        def reader():
+            try:
+                for raw in stream:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if line.startswith("event:"):
+                        seen.append(line.split(":", 1)[1].strip())
+                        if seen[-1] == "refresh":
+                            return
+            except Exception:                    # noqa: BLE001 - the stream is closed by tearDown
+                pass
+
+        threading.Thread(target=reader, daemon=True).start()
+        time.sleep(0.4)                          # let the subscription register
+        return stream, seen
+
+    def test_an_open_page_is_told_to_reload(self):
+        stream, seen = self._listen("dock")
+        try:
+            status, body = self.get("/api/refresh")
+            self.assertEqual(status, 200)
+            reply = json.loads(body)
+            self.assertTrue(reply["ok"])
+            self.assertGreaterEqual(reply["notified"], 1)
+            self.assertTrue(str(reply["build"]))
+            for _ in range(50):
+                if "refresh" in seen:
+                    break
+                time.sleep(0.1)
+            self.assertIn("refresh", seen)
+        finally:
+            stream.close()
+
+    def test_it_is_a_plain_get_so_a_bot_can_call_it(self):
+        status, body = self.get("/api/refresh")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["notified"], 0)   # nothing listening, still fine
+
+    def test_a_role_only_reaches_that_role(self):
+        dock, seen = self._listen("dock")
+        try:
+            reply = json.loads(self.get("/api/refresh?role=player")[1])
+            self.assertEqual(reply["notified"], 0)
+            time.sleep(0.6)
+            self.assertNotIn("refresh", seen)
+        finally:
+            dock.close()

@@ -33,6 +33,7 @@ Endpoints
   GET  /api/queue/dismiss|clear     -> drop the current item / empty the queue
   GET  /api/play|pause|toggle|restart                     -> transport shortcuts
   GET  /api/cmd/send?action=seek&value=42                 -> any command with a value
+  GET  /api/refresh[?role=dock|player]                    -> every open page reloads itself
   GET  /thumb?id=ID                 -> thumbnail JPEG, cached
   (the POST forms of /api/queue and /api/cmd still work)
 
@@ -1172,6 +1173,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "cleared": n, **_queue_snapshot()})
             if route == "/api/cmd/send":                           # GET command form
                 return self._api_cmd_send(qs)
+            if route == "/api/refresh":
+                # a hook for anything outside the pages - a launcher after a deploy, a bot
+                # action, or you from a browser tab - to make every open source reload
+                role = (qs.get("role") or [""])[0] or None
+                with SUB_LOCK:
+                    listeners = len([s for s in SUBS if not role or s["role"] == role])
+                publish("refresh", {"build": build_id(), "at": time.time()}, role=role)
+                print(f"  refresh -> {listeners} page(s)" + (f" (role={role})" if role else ""))
+                sys.stdout.flush()
+                return self._json({"ok": True, "notified": listeners, "build": build_id()})
             if route in ("/api/play", "/api/pause", "/api/toggle", "/api/restart"):
                 action = route[len("/api/"):]
                 return self._api_post_cmd({"action": action,

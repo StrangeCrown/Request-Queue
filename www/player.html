@@ -765,7 +765,11 @@
     lastHeard = Date.now();
     evtSource = new EventSource(api(`/api/events?role=player&pid=${encodeURIComponent(pid)}`));
     evtSource.onopen = () => { sseOpen = true; sseOpenAt = performance.now(); };
-    evtSource.onerror = () => { sseOpen = false; };
+    evtSource.onerror = () => {
+      sseOpen = false;
+      // a restarted resolver closes this socket for good; look for a new build quickly
+      [1500, 5000, 11000].forEach(ms => setTimeout(() => { if (!sseOpen) checkBuild(); }, ms));
+    };
 
     evtSource.addEventListener('hello', ev => {
       let j = {};
@@ -789,6 +793,12 @@
       reloadForBuild(String(j.build));
     });
     evtSource.addEventListener('ping', () => { lastHeard = Date.now(); });
+    evtSource.addEventListener('refresh', ev => {
+      // /api/refresh: reload even when the build looks the same, keeping the place in the video
+      let j = {};
+      try { j = JSON.parse(ev.data); } catch (e) {}
+      reloadForBuild(String(j.build || window.YTRQ_BUILD || ''));
+    });
     evtSource.addEventListener('state', ev => {
       lastHeard = Date.now();
       let j = {};
